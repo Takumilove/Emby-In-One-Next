@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 type indexedItem struct {
@@ -369,31 +370,76 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	// Image URLs are embedded by clients and stay reachable without a token, so
-	// the server access check only applies to authenticated requests.
-	if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && !a.isServerAllowed(reqCtx, resolved.ServerID) {
+	reqCtx := requestContextFrom(r.Context())
+	// 封面地址经常不带 token 直接嵌在客户端里，只在已登录时校验服务器权限
+	if reqCtx != nil && reqCtx.ProxyUser != nil && !a.isServerAllowed(reqCtx, resolved.ServerID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
-	imagePath := "/Items/" + resolved.OriginalID + "/Images/" + r.PathValue("imageType")
-	if imageIndex := r.PathValue("imageIndex"); imageIndex != "" {
-		imagePath += "/" + imageIndex
-	}
+	imageType := r.PathValue("imageType")
+	imageIndex := r.PathValue("imageIndex")
 	imageQuery := cloneValues(r.URL.Query())
 	imageQuery.Del("api_key")
 	imageQuery.Del("ApiKey")
-	resp, err := resolved.Client.Stream(r.Context(), requestContextFrom(r.Context()), a.Identity, imagePath, imageQuery)
-	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+
+	instances := a.collectAllowedInstances(reqCtx, resolved)
+	var lastResp *http.Response
+	for idx, inst := range instances {
+		imagePath := "/Items/" + inst.OriginalID + "/Images/" + imageType
+		if imageIndex != "" {
+			imagePath += "/" + imageIndex
+		}
+		queries := []url.Values{imageQuery}
+		// 跨服共享 ID 时客户端带的 tag 可能是别家服的，备用服 404 时去掉 tag 再试一次
+		if idx > 0 && hasTagQueryParam(imageQuery) {
+			queries = append(queries, cloneValuesWithoutTag(imageQuery))
+		}
+		for qIdx, query := range queries {
+			resp, err := a.fetchInstanceImage(r.Context(), reqCtx, inst, imagePath, query)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if lastResp != nil {
+						lastResp.Body.Close()
+					}
+					return
+				}
+				break
+			}
+			if resp.StatusCode < http.StatusBadRequest {
+				if lastResp != nil {
+					lastResp.Body.Close()
+				}
+				defer resp.Body.Close()
+				writeImageResponse(w, resp)
+				return
+			}
+			if qIdx+1 < len(queries) && resp.StatusCode == http.StatusNotFound {
+				resp.Body.Close()
+				continue
+			}
+			if lastResp != nil {
+				lastResp.Body.Close()
+			}
+			lastResp = resp
+			break
+		}
+	}
+
+	if lastResp != nil {
+		defer lastResp.Body.Close()
+		writeImageResponse(w, lastResp)
 		return
 	}
-	// Images ride the stream request path, which stops at redirects when
-	// directRedirect is enabled so the playback handler can classify each hop.
-	// The image handler has no such contract with the client: a 123-style
-	// upstream answers poster requests with a 302 to the netdisk's image CDN,
-	// and forwarding it while dropping the Location header leaves the client a
-	// broken image. Follow the hops here instead — posters are small, so
-	// relaying them through this proxy is cheap.
+	w.WriteHeader(http.StatusBadGateway)
+}
+
+func (a *App) fetchInstanceImage(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, imagePath string, imageQuery url.Values) (*http.Response, error) {
+	resp, err := inst.Client.Stream(ctx, reqCtx, a.Identity, imagePath, imageQuery)
+	if err != nil {
+		return nil, err
+	}
+	// 图片借用了 stream 通道，开启 302 直通时会在重定向处停下；
+	// 但网盘服封面常 302 到图床 CDN，不能把无 Location 的 302 丢给客户端，这里跟完跳转直接中继。
 	for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 		location := resp.Header.Get("Location")
 		if location == "" {
@@ -407,19 +453,21 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		if rerr != nil || abs == nil {
 			break
 		}
-		followed, ferr := resolved.Client.fetchRedirectTarget(r.Context(), abs.String(), nil)
+		followed, ferr := inst.Client.fetchRedirectTarget(ctx, abs.String(), nil)
 		if ferr != nil {
-			if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
-				return
-			}
-			w.WriteHeader(http.StatusBadGateway)
-			return
+			resp.Body.Close()
+			return nil, ferr
 		}
 		resp.Body.Close()
 		resp = followed
 	}
-	defer resp.Body.Close()
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	return resp, nil
+}
+
+func writeImageResponse(w http.ResponseWriter, resp *http.Response) {
+	if resp.StatusCode < http.StatusBadRequest {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+	}
 	for _, header := range []string{"Content-Type", "Content-Length", "ETag", "Last-Modified", "Content-Range"} {
 		if value := resp.Header.Get(header); value != "" {
 			w.Header().Set(header, value)
@@ -427,6 +475,25 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func hasTagQueryParam(values url.Values) bool {
+	for key := range values {
+		if strings.EqualFold(key, "tag") {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneValuesWithoutTag(values url.Values) url.Values {
+	cloned := cloneValues(values)
+	for key := range cloned {
+		if strings.EqualFold(key, "tag") {
+			cloned.Del(key)
+		}
+	}
+	return cloned
 }
 
 func (a *App) handleUserImageNotFound(w http.ResponseWriter, r *http.Request) {

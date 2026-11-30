@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 )
@@ -43,9 +44,9 @@ func (a *App) aggregateUpstreams(parentCtx context.Context, cfg aggregationConfi
 		}(task)
 	}
 
-	// Collect results with optional grace period
+	// 宽限期内收集结果，返回前按 task.index 排回配置顺序，避免谁先响应就抢走主 ID
 	var graceTimer <-chan time.Time
-	collected := make([]upstreamItemsResult, 0, len(tasks))
+	collected := make([]indexedResult, 0, len(tasks))
 	received := 0
 
 	for received < len(tasks) {
@@ -53,7 +54,7 @@ func (a *App) aggregateUpstreams(parentCtx context.Context, cfg aggregationConfi
 		case res := <-resultCh:
 			received++
 			if res.result.Err == nil {
-				collected = append(collected, res.result)
+				collected = append(collected, res)
 			}
 			if graceTimer == nil && len(collected) > 0 && cfg.gracePeriod > 0 {
 				graceTimer = time.After(cfg.gracePeriod)
@@ -63,16 +64,27 @@ func (a *App) aggregateUpstreams(parentCtx context.Context, cfg aggregationConfi
 				a.Logger.Debugf("Aggregation grace period expired: %d/%d servers responded", received, len(tasks))
 			}
 			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
-			return collected
+			return orderedUpstreamResults(collected)
 		case <-parentCtx.Done():
 			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
-			return collected
+			return orderedUpstreamResults(collected)
 		}
 	}
 
-	// All tasks completed within grace period
+	// 所有上游都在宽限期内返回
 	bgCancel()
-	return collected
+	return orderedUpstreamResults(collected)
+}
+
+func orderedUpstreamResults(indexed []indexedResult) []upstreamItemsResult {
+	sort.Slice(indexed, func(i, j int) bool {
+		return indexed[i].index < indexed[j].index
+	})
+	out := make([]upstreamItemsResult, len(indexed))
+	for i, entry := range indexed {
+		out[i] = entry.result
+	}
+	return out
 }
 
 // drainBackgroundResults continues collecting late results in a background goroutine.
