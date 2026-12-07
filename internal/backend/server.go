@@ -26,6 +26,7 @@ type App struct {
 	PlaybackLimiter *PlaybackLimiter
 	loginLimiter    loginRateLimiter
 	noticeThrottle  noticeThrottle
+	resumeMetaCache resumeMetadataCache
 }
 
 func NewApp() (*App, error) {

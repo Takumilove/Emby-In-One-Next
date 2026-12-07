@@ -1,11 +1,14 @@
 package backend
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
@@ -99,16 +102,212 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	})
 }
 
+const (
+	resumeItemFields         = "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,RunTimeTicks,SeriesPrimaryImageTag,SeriesName,SeriesId,SeasonId,Chapters,ProviderIds"
+	resumeMetaCacheTTL       = 60 * time.Second
+	resumeMetaCacheMaxSize   = 2000
+	resumeSingleFetchWorkers = 5
+)
+
+type resumeMetaKey struct {
+	serverID   string
+	originalID string
+}
+
+type resumeMetaEntry struct {
+	item      map[string]any
+	expiresAt time.Time
+}
+
+// resumeMetadataCache 短时缓存上游媒体项静态元数据，避免连续刷新首页反复穿透上游；
+// 读写均返回深拷贝，防止后续重写虚拟 ID 或覆盖本地 UserData 时污染缓存。
+type resumeMetadataCache struct {
+	mu      sync.RWMutex
+	entries map[resumeMetaKey]resumeMetaEntry
+}
+
+func cloneJSONMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	cloned := make(map[string]any, len(src))
+	for k, v := range src {
+		cloned[k] = cloneJSONValue(v)
+	}
+	return cloned
+}
+
+func cloneJSONValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(typed)
+	case []any:
+		cloned := make([]any, len(typed))
+		for i, elem := range typed {
+			cloned[i] = cloneJSONValue(elem)
+		}
+		return cloned
+	default:
+		return v
+	}
+}
+
+func (c *resumeMetadataCache) get(serverID, originalID string) (map[string]any, bool) {
+	if serverID == "" || originalID == "" {
+		return nil, false
+	}
+	now := time.Now()
+	c.mu.RLock()
+	entry, ok := c.entries[resumeMetaKey{serverID: serverID, originalID: originalID}]
+	c.mu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return nil, false
+	}
+	return cloneJSONMap(entry.item), true
+}
+
+func (c *resumeMetadataCache) set(serverID, originalID string, item map[string]any) {
+	if serverID == "" || originalID == "" || item == nil {
+		return
+	}
+	copied := cloneJSONMap(item)
+	now := time.Now()
+	expiresAt := now.Add(resumeMetaCacheTTL)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[resumeMetaKey]resumeMetaEntry{}
+	}
+	key := resumeMetaKey{serverID: serverID, originalID: originalID}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= resumeMetaCacheMaxSize {
+		for k, entry := range c.entries {
+			if now.After(entry.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= resumeMetaCacheMaxSize {
+			evict := resumeMetaCacheMaxSize / 10
+			if evict <= 0 {
+				evict = 1
+			}
+			for k := range c.entries {
+				delete(c.entries, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+	}
+	c.entries[key] = resumeMetaEntry{item: copied, expiresAt: expiresAt}
+}
+
+// fetchServerWatchMetadata 从单个上游拉取缺失的继续观看条目元数据：
+// 先批量查询 /Users/{userId}/Items?Ids=...，再对未命中项限流并发补拉，并写入短时缓存。
+func (a *App) fetchServerWatchMetadata(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, serverID string, validIDs []string) map[string]map[string]any {
+	localFetched := make(map[string]map[string]any, len(validIDs))
+	q := url.Values{}
+	q.Set("Ids", joinComma(validIDs))
+	q.Set("Recursive", "true")
+	q.Set("Fields", resumeItemFields)
+	path := "/Items"
+	if client.clientUserID() != "" {
+		path = "/Users/" + client.clientUserID() + "/Items"
+		q.Set("UserId", client.clientUserID())
+	}
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, q, nil)
+	if err != nil && path != "/Items" {
+		// 回退策略：若 /Users/{userId}/Items 失败（如测试模拟环境），尝试 /Items
+		fallbackQ := cloneValues(q)
+		fallbackQ.Del("UserId")
+		payload, err = client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", fallbackQ, nil)
+	}
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Warnf("[Resume] 从上游 %s (%s) 批量拉取项目元数据失败: %v", client.Name, path, redactURLInError(err))
+		}
+	} else {
+		for _, item := range asItems(payload) {
+			if id, _ := item["Id"].(string); id != "" {
+				localFetched[id] = item
+				a.resumeMetaCache.set(serverID, id, item)
+			}
+		}
+	}
+
+	// 收集批量接口未命中的条目，使用限流并发逐项补拉
+	missingIDs := make([]string, 0, len(validIDs))
+	for _, origID := range validIDs {
+		if _, exists := localFetched[origID]; !exists {
+			missingIDs = append(missingIDs, origID)
+		}
+	}
+	if len(missingIDs) == 0 {
+		return localFetched
+	}
+
+	workers := len(missingIDs)
+	if workers > resumeSingleFetchWorkers {
+		workers = resumeSingleFetchWorkers
+	}
+	sem := make(chan struct{}, workers)
+	var singleMu sync.Mutex
+	var singleWG sync.WaitGroup
+
+	for _, origID := range missingIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		singleWG.Add(1)
+		go func(targetID string) {
+			defer singleWG.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			singlePath := "/Items/" + targetID
+			singleQ := url.Values{}
+			if client.clientUserID() != "" {
+				singlePath = "/Users/" + client.clientUserID() + "/Items/" + targetID
+				singleQ.Set("UserId", client.clientUserID())
+			}
+			singleQ.Set("Fields", resumeItemFields)
+			singlePayload, singleErr := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, singlePath, singleQ, nil)
+			if singleErr != nil {
+				if a.Logger != nil {
+					a.Logger.Warnf("[Resume] 从上游 %s (%s) 单项兜底拉取项目 %s 失败: %v", client.Name, singlePath, targetID, redactURLInError(singleErr))
+				}
+				return
+			}
+			if singleItem, ok := singlePayload.(map[string]any); ok {
+				if id, _ := singleItem["Id"].(string); id != "" {
+					a.resumeMetaCache.set(serverID, id, singleItem)
+					singleMu.Lock()
+					localFetched[id] = singleItem
+					singleMu.Unlock()
+				}
+			}
+		}(origID)
+	}
+	singleWG.Wait()
+	return localFetched
+}
+
 // enrichWatchItems 为 WatchProgress 列表从上游拉取最新元数据，
-// 按服务器分组，优先通过 GET /Users/{userId}/Items?Ids=... 批量拉取（带 /Items 回退与单项兜底拉取），
+// 优先命中短时元数据缓存，未命中项按服务器并发批量拉取（带限流并发单项补拉），
 // 并覆盖写入本地 UserData。当记录的服务器离线时，通过 IDStore 将项目重新映射至在线备用实例。
 func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) []map[string]any {
 	cfg := a.ConfigStore.Snapshot()
+	fetched := make(map[resumeMetaKey]map[string]any, len(items))
 
-	// 按服务器 ID 分组，将离线服务器重新映射至在线备选实例
+	// 按服务器 ID 分组待回源条目，已命中短时缓存的直接填充
 	type serverGroup struct {
 		originalIDs []string
-		watchItems  []WatchProgress
+		seenIDs     map[string]struct{}
 	}
 	groups := map[string]*serverGroup{}
 	for i := range items {
@@ -118,100 +317,65 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		}
 		items[i].ServerID = serverID
 		items[i].OriginalItemID = originalID
+		if originalID == "" {
+			continue
+		}
+
+		key := resumeMetaKey{serverID: serverID, originalID: originalID}
+		if _, exists := fetched[key]; exists {
+			continue
+		}
+		if cached, hit := a.resumeMetaCache.get(serverID, originalID); hit {
+			fetched[key] = cached
+			continue
+		}
+
 		g, exists := groups[serverID]
 		if !exists {
-			g = &serverGroup{}
+			g = &serverGroup{seenIDs: map[string]struct{}{}}
 			groups[serverID] = g
 		}
-		g.originalIDs = append(g.originalIDs, originalID)
-		g.watchItems = append(g.watchItems, items[i])
+		if _, dup := g.seenIDs[originalID]; !dup {
+			g.seenIDs[originalID] = struct{}{}
+			g.originalIDs = append(g.originalIDs, originalID)
+		}
 	}
 
-	// 按服务器拉取元数据（当前所有分组均指向在线服务器）
-	fetched := map[string]map[string]any{} // originalID → 媒体项元数据
-	for serverID, g := range groups {
-		client := a.Upstream.ClientByID(serverID)
-		if client == nil || !client.IsOnline() {
-			continue
-		}
-		// 过滤空 ID
-		validIDs := make([]string, 0, len(g.originalIDs))
-		for _, id := range g.originalIDs {
-			if id != "" {
-				validIDs = append(validIDs, id)
-			}
-		}
-		if len(validIDs) == 0 {
-			continue
-		}
-
-		q := url.Values{}
-		q.Set("Ids", joinComma(validIDs))
-		q.Set("Recursive", "true")
-		q.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,RunTimeTicks,SeriesPrimaryImageTag,SeriesName,SeriesId,SeasonId,Chapters,ProviderIds")
-		path := "/Items"
-		if client.clientUserID() != "" {
-			path = "/Users/" + client.clientUserID() + "/Items"
-			q.Set("UserId", client.clientUserID())
-		}
-		payload, err := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, path, q, nil)
-		if err != nil && path != "/Items" {
-			// 回退策略：若 /Users/{userId}/Items 失败（如测试模拟环境），尝试 /Items
-			fallbackQ := cloneValues(q)
-			fallbackQ.Del("UserId")
-			payload, err = client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items", fallbackQ, nil)
-		}
-		if err != nil {
-			if a.Logger != nil {
-				a.Logger.Warnf("[Resume] 从上游 %s (%s) 批量拉取项目元数据失败: %v", client.Name, path, redactURLInError(err))
-			}
-		} else {
-			for _, item := range asItems(payload) {
-				if id, _ := item["Id"].(string); id != "" {
-					fetched[id] = item
-				}
-			}
-		}
-
-		// 兜底策略：对批量查询未返回的有效 ID 逐个单项拉取
-		for _, origID := range validIDs {
-			if _, exists := fetched[origID]; exists {
+	// 多上游并发拉取未命中缓存的元数据
+	if len(groups) > 0 {
+		var fetchedMu sync.Mutex
+		var serverWG sync.WaitGroup
+		for serverID, g := range groups {
+			client := a.Upstream.ClientByID(serverID)
+			if client == nil || !client.IsOnline() || len(g.originalIDs) == 0 {
 				continue
 			}
-			singlePath := "/Items/" + origID
-			singleQ := url.Values{}
-			if client.clientUserID() != "" {
-				singlePath = "/Users/" + client.clientUserID() + "/Items/" + origID
-				singleQ.Set("UserId", client.clientUserID())
-			}
-			singleQ.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,RunTimeTicks,SeriesPrimaryImageTag,SeriesName,SeriesId,SeasonId,Chapters,ProviderIds")
-			singlePayload, singleErr := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, singlePath, singleQ, nil)
-			if singleErr != nil {
-				if a.Logger != nil {
-					a.Logger.Warnf("[Resume] 从上游 %s (%s) 单项兜底拉取项目 %s 失败: %v", client.Name, singlePath, origID, redactURLInError(singleErr))
+			serverWG.Add(1)
+			go func(srvID string, c *UpstreamClient, validIDs []string) {
+				defer serverWG.Done()
+				localFetched := a.fetchServerWatchMetadata(r.Context(), reqCtx, c, srvID, validIDs)
+				if len(localFetched) == 0 {
+					return
 				}
-				continue
-			}
-			if singleItem, ok := singlePayload.(map[string]any); ok {
-				if id, _ := singleItem["Id"].(string); id != "" {
-					fetched[id] = singleItem
+				fetchedMu.Lock()
+				for origID, item := range localFetched {
+					fetched[resumeMetaKey{serverID: srvID, originalID: origID}] = item
 				}
-			}
+				fetchedMu.Unlock()
+			}(serverID, client, g.originalIDs)
 		}
+		serverWG.Wait()
 	}
 
 	// 保持原顺序构建最终结果并覆盖本地 UserData
 	var result []map[string]any
 	for _, wp := range items {
-		rawItem, ok := fetched[wp.OriginalItemID]
+		rawItem, ok := fetched[resumeMetaKey{serverID: wp.ServerID, originalID: wp.OriginalItemID}]
 		if !ok {
 			continue
 		}
-		// 在修改前浅拷贝 item map
-		item := make(map[string]any, len(rawItem))
-		for k, v := range rawItem {
-			item[k] = v
-		}
+		// 深拷贝后再改写虚拟 ID，避免跨请求或并发场景下共享嵌套 map/slice
+		item := cloneJSONMap(rawItem)
 		// 将上游 ID 重写为代理虚拟 ID
 		rewriteResponseIDs(item, wp.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		// 确保项目上存在 RunTimeTicks 运行时长
