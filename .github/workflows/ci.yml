@@ -5,16 +5,28 @@ on:
     branches: [main, master]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go:
     name: Go build, vet and test
     runs-on: ubuntu-latest
+    env:
+      GOCACHE: ${{ runner.temp }}/go-build-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.GOCACHE }}
+          key: ci-go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'third_party/**') }}
+          restore-keys: |
+            ci-go-build-${{ runner.os }}-
       # The SQLite driver is cgo over a vendored amalgamation, so the package only builds
       # with a working C toolchain (gcc is preinstalled on the runner).
       - name: Build

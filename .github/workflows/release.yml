@@ -26,128 +26,25 @@ concurrency:
 
 # 本工作流只在 GitHub 的 Takumilove/Emby-In-One-Next 上执行：
 # 仓库会镜像到 Gitea（MineNine/Emby-In-One），若 Gitea Actions 已启用，
-# 同步过去的 V 开头 tag 也会触发本文件——两个 job 的 if 守卫会让它
+# 同步过去的 V 开头 tag 也会触发本文件——各 job 的 if 守卫会让它
 # 在 Gitea 上直接跳过，发布只在 GitHub 进行。
 jobs:
-  build:
-    name: Build release assets
+  test:
+    name: Vet, test and stage meta assets
     if: github.repository == 'Takumilove/Emby-In-One-Next'
     runs-on: ubuntu-latest
-    # 与 Dockerfile 的 builder 阶段同一基础镜像：发布二进制与 Docker 自建产物
-    # 出自同一套 Go / 工具链。SQLite 是 vendored cgo，交叉编译依赖各目标的
-    # C 交叉编译器（Debian bookworm 全部提供）。
+    # 与 Dockerfile 的 builder 阶段同一基础镜像：发布构建与 Docker 自建产物
+    # 出自同一套 Go / 工具链。SQLite 是 vendored cgo，宿主 gcc 已内置。
     container: golang:1.23-bookworm
-    # 容器 job 的默认 shell 是 sh（dash），不支持 set -o pipefail 与 [[ ]]；
-    # 下面的构建脚本全部按 bash 编写，必须显式指定 bash。
     defaults:
       run:
         shell: bash
+    env:
+      GOCACHE: ${{ runner.temp }}/go-build-cache
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cross toolchains
-        run: |
-          apt-get update
-          # libc6-dev-*-cross 必须显式列出：交叉 gcc 元包对它们只是 Recommends，
-          # --no-install-recommends 会跳过。缺了它们，交叉编译回退读到宿主机的
-          # /usr/include/stdlib.h，随后 bits/ 多架构头找不到，runtime/cgo 编译失败。
-          apt-get install -y --no-install-recommends \
-            build-essential \
-            file \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-            gcc-mips-linux-gnu libc6-dev-mips-cross \
-            gcc-mipsel-linux-gnu libc6-dev-mipsel-cross \
-            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
-
-      - name: Vet
-        run: go vet ./...
-
-      # -race 的完整门禁在 ci.yml（push 到 main 时跑）；发布构建只做无插桩的
-      # 快速回归，避免每次发布都多等一遍竞态检测的时间。
-      - name: Test
-        run: go test -timeout 15m ./...
-
-      - name: Build static binaries for all supported architectures
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          VERSION="v${TAG#V}"
-          mkdir -p dist
-          # arm 为 armv7 硬浮点（Debian armhf 基线，覆盖树莓派 2 及以上）；
-          # armv6（树莓派一代 / Zero）不在预编译范围内。
-          # netgo + osusergo + -extldflags -static：纯静态、自带 DNS/用户解析，
-          # 不依赖目标机器的 glibc 版本与 NSS 动态库。
-          build() {
-            local goarch="$1" cc="$2" goarm="${3:-}"
-            echo "==> Building linux/${goarch} (GOARM=${goarm:-none}) with CC=${cc}..."
-            # -buildvcs=false: 容器 job 的工作区属主与运行用户不一致，go 的
-            # VCS 戳记调 git 会以 128 拒绝；版本号已由 -X 注入，无需戳记。
-            CGO_ENABLED=1 CC="$cc" GOARM="$goarm" GOOS=linux GOARCH="$goarch" \
-              go build -trimpath -buildvcs=false -tags "netgo osusergo" \
-              -ldflags "-s -w -X main.Version=${VERSION} -extldflags -static" \
-              -o "dist/Emby-In-One-Next-linux-${goarch}-${VERSION}" ./cmd/emby-in-one-next
-          }
-          build amd64   gcc
-          build arm64   aarch64-linux-gnu-gcc
-          build arm     arm-linux-gnueabihf-gcc 7
-          build mips    mips-linux-gnu-gcc
-          build mipsle  mipsel-linux-gnu-gcc
-          build riscv64 riscv64-linux-gnu-gcc
-
-      - name: Smoke test and verify static linking
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          VERSION="v${TAG#V}"
-          # 容器本身是 linux/amd64，可以直接执行一次 --version 验证产物
-          "./dist/Emby-In-One-Next-linux-amd64-${VERSION}" --version
-          for f in dist/Emby-In-One-Next-linux-*; do
-            if ! file "$f" | grep -q "statically linked"; then
-              echo "::error::${f} 不是静态链接" >&2
-              file "$f" >&2
-              exit 1
-            fi
-          done
-
-      - name: Stage panel and script assets
-        run: |
-          cp public/admin.html public/admin.js dist/
-          cp emby-in-one-next-cli.sh release-install.sh dist/
-
-      - name: Build Docker source archive
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          VERSION="v${TAG#V}"
-          # 容器 job 的工作区属主与运行用户不一致，git archive 前先声明信任
-          # （go build 的 VCS 戳记就是栽在这个属主差异上，见上一步注释）。
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          # emby-in-one-next-cli.sh 的 Docker 模式在线更新按此清单解包部署
-          # （cmd / internal / third_party / public / go.mod + Dockerfile 等）。
-          # git archive 只含已提交文件，并按 .gitattributes 统一为 LF 行尾。
-          git archive --format=tar.gz --prefix="emby-in-one-next/" \
-            -o "dist/Emby-In-One-Next-docker-${VERSION}.tar.gz" HEAD \
-            cmd internal third_party public go.mod \
-            Dockerfile .dockerignore docker-compose.yml \
-            emby-in-one-next-cli.sh \
-            README.md README_EN.md Update.md LICENSE
-
-      - name: Generate .sha256 for every asset
-        run: |
-          set -euo pipefail
-          cd dist
-          # 校验和文件里记录的是裸文件名（sha256sum 的第二列），
-          # 与 release-install.sh verify_sha256 按 URL 末段匹配的解析方式一致。
-          for f in *; do
-            [[ "$f" == *.sha256 ]] && continue
-            sha256sum "$f" > "${f}.sha256"
-          done
-          ls -l
-
+      # 优先校验 Update.md 章节，缺章节时不等测试跑完直接快速失败
       - name: Extract release notes from Update.md
         env:
           TAG: ${{ github.ref_name }}
@@ -215,24 +112,175 @@ jobs:
             cat section.md
           } > release-notes.md
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.GOCACHE }}
+          key: release-test-go-build-${{ hashFiles('go.mod', 'third_party/**') }}
+          restore-keys: |
+            release-test-go-build-
+
+      - name: Vet
+        run: go vet ./...
+
+      # -race 的完整门禁在 ci.yml（push 到 main 时跑）；发布构建只做无插桩的
+      # 快速回归，避免每次发布都多等一遍竞态检测的时间。
+      - name: Test
+        run: go test -timeout 15m ./...
+
+      - name: Stage panel, scripts and Docker source archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="v${TAG#V}"
+          mkdir -p dist-meta
+          cp public/admin.html public/admin.js emby-in-one-next-cli.sh release-install.sh dist-meta/
+          # 容器 job 的工作区属主与运行用户不一致，git archive 前先声明信任。
+          # git archive 只含已提交文件，并按 .gitattributes 统一为 LF 行尾。
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git archive --format=tar.gz --prefix="emby-in-one-next/" \
+            -o "dist-meta/Emby-In-One-Next-docker-${VERSION}.tar.gz" HEAD \
+            cmd internal third_party public go.mod \
+            Dockerfile .dockerignore docker-compose.yml \
+            emby-in-one-next-cli.sh \
+            README.md README_EN.md Update.md LICENSE
+
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: release-meta
           path: |
-            dist/
+            dist-meta/
             release-notes.md
+          if-no-files-found: error
+          retention-days: 5
+
+  build-binaries:
+    name: Build (${{ matrix.goarch }})
+    if: github.repository == 'Takumilove/Emby-In-One-Next'
+    needs: test
+    runs-on: ubuntu-latest
+    container: golang:1.23-bookworm
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOCACHE: ${{ runner.temp }}/go-build-cache-${{ matrix.goarch }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goarch: amd64
+            cc: gcc
+            goarm: ""
+            apt_pkg: ""
+          - goarch: arm64
+            cc: aarch64-linux-gnu-gcc
+            goarm: ""
+            apt_pkg: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
+          - goarch: arm
+            cc: arm-linux-gnueabihf-gcc
+            goarm: "7"
+            apt_pkg: "gcc-arm-linux-gnueabihf libc6-dev-armhf-cross"
+          - goarch: mips
+            cc: mips-linux-gnu-gcc
+            goarm: ""
+            apt_pkg: "gcc-mips-linux-gnu libc6-dev-mips-cross"
+          - goarch: mipsle
+            cc: mipsel-linux-gnu-gcc
+            goarm: ""
+            apt_pkg: "gcc-mipsel-linux-gnu libc6-dev-mipsel-cross"
+          - goarch: riscv64
+            cc: riscv64-linux-gnu-gcc
+            goarm: ""
+            apt_pkg: "gcc-riscv64-linux-gnu libc6-dev-riscv64-cross"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (${{ matrix.goarch }})
+        run: |
+          set -euo pipefail
+          apt-get update
+          # libc6-dev-*-cross 必须显式列出：交叉 gcc 元包对它们只是 Recommends，
+          # --no-install-recommends 会跳过，导致 runtime/cgo 编译失败。
+          apt-get install -y --no-install-recommends file ${{ matrix.apt_pkg }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.GOCACHE }}
+          key: release-go-build-${{ matrix.goarch }}-${{ hashFiles('go.mod', 'third_party/**') }}
+          restore-keys: |
+            release-go-build-${{ matrix.goarch }}-
+
+      - name: Build static binary (${{ matrix.goarch }})
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+          TARGET_CC: ${{ matrix.cc }}
+          TARGET_GOARM: ${{ matrix.goarm }}
+        run: |
+          set -euo pipefail
+          VERSION="v${TAG#V}"
+          mkdir -p dist
+          OUT="dist/Emby-In-One-Next-linux-${TARGET_ARCH}-${VERSION}"
+          echo "==> Building linux/${TARGET_ARCH} (GOARM=${TARGET_GOARM:-none}) with CC=${TARGET_CC}..."
+          # -buildvcs=false: 容器 job 的工作区属主与运行用户不一致，版本号已由 -X 注入。
+          CGO_ENABLED=1 CC="$TARGET_CC" GOARM="$TARGET_GOARM" GOOS=linux GOARCH="$TARGET_ARCH" \
+            go build -trimpath -buildvcs=false -tags "netgo osusergo" \
+            -ldflags "-s -w -X main.Version=${VERSION} -extldflags -static" \
+            -o "$OUT" ./cmd/emby-in-one-next
+          if [[ "$TARGET_ARCH" == "amd64" ]]; then
+            "./$OUT" --version
+          fi
+          if ! file "$OUT" | grep -q "statically linked"; then
+            echo "::error::${OUT} 不是静态链接" >&2
+            file "$OUT" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.goarch }}
+          path: dist/Emby-In-One-Next-linux-*
           if-no-files-found: error
           retention-days: 5
 
   publish:
     name: Create GitHub release
     if: github.repository == 'Takumilove/Emby-In-One-Next'
-    needs: build
+    needs: [test, build-binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: release-assets
+          name: release-meta
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+
+      - name: Prepare checksums and verify assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          mv dist-meta/* dist/
+          rmdir dist-meta
+          shopt -s nullglob
+          bins=(dist/Emby-In-One-Next-linux-*)
+          if [[ ${#bins[@]} -ne 6 ]]; then
+            echo "::error::期望 6 个架构二进制，实际 ${#bins[@]} 个" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+          cd dist
+          # 校验和文件里记录的是裸文件名（sha256sum 的第二列），
+          # 与 release-install.sh verify_sha256 按 URL 末段匹配的解析方式一致。
+          for f in *; do
+            [[ "$f" == *.sha256 ]] && continue
+            sha256sum "$f" > "${f}.sha256"
+          done
+          ls -lh
 
       - name: Create release and upload assets
         env:
