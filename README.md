@@ -47,6 +47,9 @@
 - 兼容 Emby 官方客户端（Web / Android TV / iOS / macOS / Windows）及 Hills Lite、Infuse、Yamby、AfuseKt、VidHub、SenPlayer 等第三方客户端。
 - 补齐 `/Users/{userId}/...` 与通用路由双向映射（`Resume`、`NextUp`、`PlaybackInfo`、`Episodes`、`Seasons`、`Similar`、`ThemeMedia`、`Search/Hints`），处理路径大小写差异、表单/Query 鉴权，并对部分客户端拼接的畸变直链路径做兜底还原。
 
+> [!NOTE]
+> **Windows 端 Hills Lite 直连（302 重定向）播放报 `401` / `load fail`**：系内置 `mpv` 跨主机携带本地 Token 所致，安装 8 行 `mpv` Lua 脚本即可解决，详见 [tools/hills-lite-fix/](tools/hills-lite-fix/) 或下方 [Windows 端 Hills Lite 直连播放报 401 (`load fail`)](#windows-端-hills-lite-直连播放报-401-load-fail)。
+
 ---
 
 ## 界面预览

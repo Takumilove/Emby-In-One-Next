@@ -47,6 +47,9 @@ Thanks to [@chen3861229](https://github.com/chen3861229) for the original archit
 - Tested with official Emby clients (Web, Android TV, iOS, macOS, Windows) as well as Hills Lite, Infuse, Yamby, AfuseKt, VidHub, and SenPlayer.
 - Provides bidirectional `/Users/{userId}/...` and top-level routes (`Resume`, `NextUp`, `PlaybackInfo`, `Episodes`, `Seasons`, `Similar`, `ThemeMedia`, `Search/Hints`), case-insensitive path normalization, JSON/form/query auth, and fallback recovery for malformed client stream paths.
 
+> [!NOTE]
+> **Windows Hills Lite `401` (`load fail`) in Direct/Redirect Mode**: Caused by the embedded `mpv` forwarding the local gateway token across a `302` redirect. Install the 8-line `mpv` Lua hook via [tools/hills-lite-fix/](tools/hills-lite-fix/) or see [Windows Hills Lite `401` (`load fail`) in Direct/Redirect Mode](#windows-hills-lite-401-load-fail-in-directredirect-mode).
+
 ---
 
 ## Preview
