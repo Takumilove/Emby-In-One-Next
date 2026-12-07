@@ -14,6 +14,13 @@ type AdditionalInstance struct {
 	ServerID   string
 }
 
+// PromotedMapping 描述删服时被无损提升为新主归属的幸存副本映射。
+type PromotedMapping struct {
+	VirtualID  string
+	ServerID   string
+	OriginalID string
+}
+
 type ResolvedID struct {
 	OriginalID     string
 	ServerID       string
@@ -351,42 +358,98 @@ func (s *IDStore) evictExpiredStreamState() {
 	}
 }
 
-// RemoveByServerID removes every mapping belonging to the deleted upstream,
-// both primary entries registered for it and additional-instance entries on surviving primaries.
-// It cascades to drop additional instances belonging to primaries on the deleted server.
+// RemoveByServerID removes every mapping belonging to the deleted upstream while
+// promoting any surviving additional instances to become the new primary mapping.
 func (s *IDStore) RemoveByServerID(serverID string) error {
+	_, err := s.RemoveByServerIDWithPromotion(serverID)
+	return err
+}
+
+// RemoveByServerIDWithPromotion 删除指定上游节点的映射，并将持有幸存副本的虚拟条目
+// 自动提升为新主归属（保留原 virtualID），同时在单事务内保证数据库与内存一致。
+func (s *IDStore) RemoveByServerIDWithPromotion(serverID string) ([]PromotedMapping, error) {
 	if serverID == "" {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.db != nil {
-		err := s.db.withWriteTx(func() error {
-			// 1. Cascade cleanup: delete additional instances owned by primaries that belong to this server.
-			if err := s.db.execParams(
-				`DELETE FROM id_additional_instances WHERE virtual_id IN (SELECT virtual_id FROM id_mappings WHERE server_id = ?)`,
-				serverID,
-			); err != nil {
-				return err
+	type promotePlan struct {
+		virtualID  string
+		newPrimary AdditionalInstance
+		remaining  []AdditionalInstance
+	}
+	var promotions []promotePlan
+	var toDelete []string
+	var promoted []PromotedMapping
+
+	for virtualID, entry := range s.virtualToOriginal {
+		if entry.ServerID != serverID {
+			continue
+		}
+		var survivors []AdditionalInstance
+		for _, other := range entry.OtherInstances {
+			if other.ServerID != serverID {
+				survivors = append(survivors, other)
 			}
-			// 2. Delete additional instances that point directly to this server.
-			if err := s.db.execParams(`DELETE FROM id_additional_instances WHERE server_id = ?`, serverID); err != nil {
-				return err
-			}
-			// 3. Delete primary mappings for this server.
-			return s.db.execParams(`DELETE FROM id_mappings WHERE server_id = ?`, serverID)
-		})
-		if err != nil {
-			return err
+		}
+		if len(survivors) > 0 {
+			newPrimary := survivors[0]
+			promotions = append(promotions, promotePlan{
+				virtualID:  virtualID,
+				newPrimary: newPrimary,
+				remaining:  append([]AdditionalInstance(nil), survivors[1:]...),
+			})
+			promoted = append(promoted, PromotedMapping{
+				VirtualID:  virtualID,
+				ServerID:   newPrimary.ServerID,
+				OriginalID: newPrimary.OriginalID,
+			})
+		} else {
+			toDelete = append(toDelete, virtualID)
 		}
 	}
 
-	for virtualID, entry := range s.virtualToOriginal {
-		if entry.ServerID == serverID {
-			delete(s.virtualToOriginal, virtualID)
-			continue
+	if s.db != nil {
+		err := s.db.withWriteTx(func() error {
+			// 1. 将存在幸存副本的虚拟条目提升为新主映射，并从附表移除已提升的那条记录
+			for _, plan := range promotions {
+				if err := s.db.execParams(
+					`UPDATE id_mappings SET original_id = ?, server_id = ? WHERE virtual_id = ?`,
+					plan.newPrimary.OriginalID, plan.newPrimary.ServerID, plan.virtualID,
+				); err != nil {
+					return err
+				}
+				if err := s.db.execParams(
+					`DELETE FROM id_additional_instances WHERE virtual_id = ? AND original_id = ? AND server_id = ?`,
+					plan.virtualID, plan.newPrimary.OriginalID, plan.newPrimary.ServerID,
+				); err != nil {
+					return err
+				}
+			}
+			// 2. 删除所有指向被删上游的附表副本
+			if err := s.db.execParams(`DELETE FROM id_additional_instances WHERE server_id = ?`, serverID); err != nil {
+				return err
+			}
+			// 3. 删除仍留在被删上游上的孤立主记录（此时无幸存副本）
+			return s.db.execParams(`DELETE FROM id_mappings WHERE server_id = ?`, serverID)
+		})
+		if err != nil {
+			return nil, err
 		}
+	}
+
+	for _, plan := range promotions {
+		if entry, ok := s.virtualToOriginal[plan.virtualID]; ok {
+			entry.OriginalID = plan.newPrimary.OriginalID
+			entry.ServerID = plan.newPrimary.ServerID
+			entry.OtherInstances = plan.remaining
+		}
+	}
+	for _, virtualID := range toDelete {
+		delete(s.virtualToOriginal, virtualID)
+	}
+	for _, entry := range s.virtualToOriginal {
 		kept := entry.OtherInstances[:0]
 		for _, other := range entry.OtherInstances {
 			if other.ServerID == serverID {
@@ -397,7 +460,12 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 		entry.OtherInstances = kept
 	}
 	s.rebuildIndexesLocked()
-	// 同步清理已移除上游关联的图片 tag 路由记录
+	// 同步清理已移除上游关联的活跃流记录与图片 tag 路由
+	for vid, active := range s.activeStreamServer {
+		if active.ServerID == serverID {
+			delete(s.activeStreamServer, vid)
+		}
+	}
 	if len(s.imageTagRoutes) > 0 {
 		keptOrder := make([]imageTagKey, 0, len(s.imageTagOrder))
 		for _, key := range s.imageTagOrder {
@@ -409,7 +477,7 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 		}
 		s.imageTagOrder = keptOrder
 	}
-	return nil
+	return promoted, nil
 }
 
 // rebuildIndexesLocked recomputes both derived indexes from virtualToOriginal.

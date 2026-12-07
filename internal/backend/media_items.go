@@ -423,24 +423,32 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 	}, tasks)
 }
 
+func typedTMDBKey(itemType, tmdb string) string {
+	t := strings.ToLower(strings.TrimSpace(itemType))
+	if t != "" {
+		return t + ":tmdb:" + tmdb
+	}
+	return "tmdb:" + tmdb
+}
+
 // getItemKey generates a deduplication key for an item.
 // Returns empty string if the item cannot be deduplicated.
 func getItemKey(item map[string]any) string {
-	// Priority 1: TMDB ID
+	itemType, _ := item["Type"].(string)
+	// Priority 1: TMDB ID（带媒体类型前缀，避免电影与剧集同号误合）
 	if providerIDs, ok := item["ProviderIds"].(map[string]any); ok {
 		if tmdb, ok := providerIDs["Tmdb"].(string); ok && tmdb != "" {
-			return "tmdb:" + tmdb
+			return typedTMDBKey(itemType, tmdb)
 		}
 	}
-	// Priority 2: Movie/Series by Name + Year
-	itemType, _ := item["Type"].(string)
+	// Priority 2: Movie/Series by Type + Name + Year
 	if itemType == "Movie" || itemType == "Series" {
 		name, _ := item["Name"].(string)
 		year := ""
 		if y, ok := numericInt(item["ProductionYear"]); ok {
 			year = strconv.Itoa(y)
 		}
-		return "name:" + strings.ToLower(name) + ":" + year
+		return strings.ToLower(itemType) + ":name:" + strings.ToLower(name) + ":" + year
 	}
 	// Priority 3: Episode by SeriesName + Season:Episode
 	if itemType == "Episode" {
@@ -462,6 +470,7 @@ func getItemKey(item map[string]any) string {
 // so the merger matches on facts instead and only refuses clearly different items.
 type dedupFacts struct {
 	tmdb string
+	imdb string // lower-cased
 	name string // lower-cased
 	year string // "" when the upstream did not send one
 	typ  string // "Movie" or "Series"
@@ -477,22 +486,27 @@ func dedupFactsOf(item map[string]any) dedupFacts {
 	}
 	if providerIDs, ok := item["ProviderIds"].(map[string]any); ok {
 		f.tmdb, _ = providerIDs["Tmdb"].(string)
+		if imdb, ok := providerIDs["Imdb"].(string); ok {
+			f.imdb = strings.ToLower(strings.TrimSpace(imdb))
+		}
 	}
 	return f
 }
 
 // movieSeriesMatch reports whether candidate and existing plausibly describe the
-// same title. Distinct non-empty Tmdb ids always mean different titles; otherwise
-// the name must agree and the years must not contradict (a missing year on either
-// side keeps the match possible — that asymmetry is exactly what broke merging).
+// same title. Distinct non-empty Tmdb/Imdb ids or mismatched media types always
+// mean different titles; otherwise the name must agree and years must not contradict.
 func movieSeriesMatch(a, b dedupFacts) bool {
+	if a.typ != b.typ {
+		return false
+	}
 	if a.tmdb != "" && b.tmdb != "" && a.tmdb != b.tmdb {
 		return false
 	}
-	if a.name == "" || a.name != b.name {
+	if a.imdb != "" && b.imdb != "" && a.imdb != b.imdb {
 		return false
 	}
-	if a.typ != b.typ {
+	if a.name == "" || a.name != b.name {
 		return false
 	}
 	return a.year == "" || b.year == "" || a.year == b.year
@@ -645,7 +659,12 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			switch itemType {
 			case "Movie", "Series":
 				if facts.tmdb != "" {
-					entry = seenTmdb["tmdb:"+facts.tmdb]
+					if cand := seenTmdb[typedTMDBKey(facts.typ, facts.tmdb)]; cand != nil {
+						// 强 ID 冲突（例如不同的 IMDb ID）或类型不一致时不合并
+						if cand.facts.typ == facts.typ && (facts.imdb == "" || cand.facts.imdb == "" || facts.imdb == cand.facts.imdb) {
+							entry = cand
+						}
+					}
 				}
 				if entry == nil {
 					for _, e := range seenName[facts.name] {
@@ -665,6 +684,16 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			if entry != nil {
 				// Duplicate: associate as an additional instance of the same item.
 				a.IDStore.AssociateAdditionalInstance(entry.virtualID, originalID, result.ServerID)
+				if facts.tmdb != "" && entry.facts.tmdb == "" {
+					seenTmdb[typedTMDBKey(entry.facts.typ, facts.tmdb)] = entry
+					entry.facts.tmdb = facts.tmdb
+				}
+				if facts.imdb != "" && entry.facts.imdb == "" {
+					entry.facts.imdb = facts.imdb
+				}
+				if facts.year != "" && entry.facts.year == "" {
+					entry.facts.year = facts.year
+				}
 				if isBetterMetadata(merged[entry.mergedIndex], entry.serverID, item, result.ServerID, cfg) {
 					delete(item, "Id")
 					rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
@@ -672,10 +701,8 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 					recordItemImageTags(item, entry.virtualID, result.ServerID, a.IDStore)
 					merged[entry.mergedIndex] = item
 					entry.serverID = result.ServerID
-					// The replacement's facts may be richer (e.g. it carries the
-					// tmdb id); rebind so later lookups can use them.
 					if facts.tmdb != "" {
-						seenTmdb["tmdb:"+facts.tmdb] = entry
+						seenTmdb[typedTMDBKey(facts.typ, facts.tmdb)] = entry
 						entry.facts.tmdb = facts.tmdb
 					}
 				}
@@ -688,7 +715,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			switch itemType {
 			case "Movie", "Series":
 				if facts.tmdb != "" {
-					seenTmdb["tmdb:"+facts.tmdb] = entry
+					seenTmdb[typedTMDBKey(facts.typ, facts.tmdb)] = entry
 				}
 				seenName[facts.name] = append(seenName[facts.name], entry)
 			case "Episode":

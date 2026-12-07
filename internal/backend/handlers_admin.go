@@ -361,9 +361,12 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Clean up database records for this server
+	// 先提升有幸存副本的虚拟 ID 并迁移其观看进度，再清理无副本的孤立数据
+	var promoted []PromotedMapping
 	if a.IDStore != nil && serverID != "" {
-		if err := a.IDStore.RemoveByServerID(serverID); err != nil && a.Logger != nil {
+		var err error
+		promoted, err = a.IDStore.RemoveByServerIDWithPromotion(serverID)
+		if err != nil && a.Logger != nil {
 			a.Logger.Errorf("delete upstream %s: remove ID mappings: %v", serverID, err)
 		}
 	}
@@ -373,6 +376,9 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if a.WatchStore != nil && serverID != "" {
+		if err := a.WatchStore.MigratePromotedMappings(promoted); err != nil && a.Logger != nil {
+			a.Logger.Errorf("delete upstream %s: migrate watch progress: %v", serverID, err)
+		}
 		if err := a.WatchStore.DeleteServerData(serverID); err != nil && a.Logger != nil {
 			a.Logger.Errorf("delete upstream %s: delete watch progress: %v", serverID, err)
 		}
@@ -861,6 +867,11 @@ func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {
 	if a.WatchStore != nil {
 		if err := a.WatchStore.DeleteUser(id); err != nil && a.Logger != nil {
 			a.Logger.Warnf("failed to delete watch data for user %s: %s", id, redactURLInError(err))
+		}
+	}
+	if a.DisplayPrefs != nil {
+		if err := a.DisplayPrefs.DeleteUser(id); err != nil && a.Logger != nil {
+			a.Logger.Warnf("delete user %s: remove display preferences: %v", id, err)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})

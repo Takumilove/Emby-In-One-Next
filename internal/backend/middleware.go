@@ -193,6 +193,8 @@ var canonicalPathSegments = map[string]string{
 	"userdata":                  "UserData",
 	"favoriteitems":             "FavoriteItems",
 	"hidefromresume":            "HideFromResume",
+	"displaypreferences":        "DisplayPreferences",
+	"partial":                   "Partial",
 }
 
 func normalizeEmbyPath(p string) string {

@@ -397,6 +397,32 @@ func (ws *WatchStore) DeleteUser(proxyUserID string) error {
 	return ws.db.writeParams(`DELETE FROM user_watch_progress WHERE proxy_user_id = ?`, proxyUserID)
 }
 
+// MigratePromotedMappings 将删服后已提升到幸存副本的虚拟条目观看记录迁至新主服务器与新原始 ID。
+func (ws *WatchStore) MigratePromotedMappings(promoted []PromotedMapping) error {
+	if len(promoted) == 0 {
+		return nil
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.db.withWriteTx(func() error {
+		for _, p := range promoted {
+			if err := ws.db.execParams(
+				`UPDATE user_watch_progress SET server_id = ?, original_item_id = ? WHERE virtual_item_id = ?`,
+				p.ServerID, p.OriginalID, p.VirtualID,
+			); err != nil {
+				return err
+			}
+			if err := ws.db.execParams(
+				`UPDATE user_watch_progress SET series_original_id = ? WHERE series_virtual_id = ?`,
+				p.OriginalID, p.VirtualID,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // DeleteServerData removes all watch data for a deleted server.
 func (ws *WatchStore) DeleteServerData(serverID string) error {
 	if serverID == "" {

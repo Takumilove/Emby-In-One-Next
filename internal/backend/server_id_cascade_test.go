@@ -12,19 +12,18 @@ func TestRemoveByServerIDCascadeClean(t *testing.T) {
 	}
 	defer store.Close()
 
-	// 1. virtA is primarily mapped to srv-A ("movie-1", "srv-A")
+	// 1. virtA is primarily mapped to srv-A ("movie-1", "srv-A") with surviving replica on srv-B
 	virtA := store.GetOrCreateVirtualID("movie-1", "srv-A")
-
-	// Associate an additional instance from srv-B onto virtA
 	store.AssociateAdditionalInstance(virtA, "movie-1-b", "srv-B")
 
-	// 2. virtB is primarily mapped to srv-B ("movie-2", "srv-B")
-	virtB := store.GetOrCreateVirtualID("movie-2", "srv-B")
+	// 2. virtOnlyA exists solely on srv-A with no replicas
+	virtOnlyA := store.GetOrCreateVirtualID("only-a", "srv-A")
 
-	// Associate an additional instance from srv-A onto virtB
+	// 3. virtB is primarily mapped to srv-B ("movie-2", "srv-B")
+	virtB := store.GetOrCreateVirtualID("movie-2", "srv-B")
 	store.AssociateAdditionalInstance(virtB, "movie-2-a", "srv-A")
 
-	// 3. virtC is purely on srv-C
+	// 4. virtC is purely on srv-C
 	virtC := store.GetOrCreateVirtualID("movie-3", "srv-C")
 
 	// Verify all exist before deletion
@@ -41,15 +40,20 @@ func TestRemoveByServerIDCascadeClean(t *testing.T) {
 	}
 
 	// Verify:
-	// a. virtA must be completely gone (primary was on srv-A, and the child instance on srv-B should also be cleaned up!)
-	if r := store.ResolveVirtualID(virtA); r != nil {
-		t.Errorf("virtA should be removed completely, but got: %+v", r)
+	// a. virtA must survive by promoting srv-B's replica to primary, keeping the same virtual ID!
+	rA := store.ResolveVirtualID(virtA)
+	if rA == nil || rA.ServerID != "srv-B" || rA.OriginalID != "movie-1-b" || len(rA.OtherInstances) != 0 {
+		t.Errorf("virtA should promote surviving replica movie-1-b@srv-B, got: %+v", rA)
 	}
 	if r := store.ResolveByOriginalID("movie-1"); r != nil {
-		t.Errorf("movie-1 on srv-A should not be resolvable, but got: %+v", r)
+		t.Errorf("movie-1 on deleted srv-A should not be resolvable, but got: %+v", r)
 	}
-	if r := store.ResolveByOriginalID("movie-1-b"); r != nil {
-		t.Errorf("movie-1-b (orphan additional instance) should not be resolvable, but got: %+v", r)
+	if r := store.ResolveByOriginalID("movie-1-b"); r == nil || r.ServerID != "srv-B" {
+		t.Errorf("movie-1-b should resolve to promoted srv-B, got: %+v", r)
+	}
+	// b. virtOnlyA (no replicas) must be completely removed
+	if r := store.ResolveVirtualID(virtOnlyA); r != nil {
+		t.Errorf("virtOnlyA should be removed completely, but got: %+v", r)
 	}
 
 	// b. virtB must still exist on srv-B, but its additional instance from srv-A must be gone!

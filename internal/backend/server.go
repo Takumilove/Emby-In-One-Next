@@ -23,6 +23,7 @@ type App struct {
 	UserStore       *UserStore
 	WatchStore      *WatchStore
 	PlaybackHistory *PlaybackHistoryStore
+	DisplayPrefs    *DisplayPreferencesStore
 	HiddenLibraries *HiddenLibraryStore
 	libraryCache    *upstreamLibraryCache
 	PlaybackLimiter *PlaybackLimiter
@@ -60,6 +61,7 @@ func NewApp() (*App, error) {
 	var userStore *UserStore
 	var watchStore *WatchStore
 	var playbackHistory *PlaybackHistoryStore
+	var displayPrefs *DisplayPreferencesStore
 	var hiddenLibraries *HiddenLibraryStore
 	if db := idStore.DB(); db != nil {
 		us, err := NewUserStore(db, logger)
@@ -80,6 +82,12 @@ func NewApp() (*App, error) {
 		} else {
 			playbackHistory = phs
 		}
+		dps, err := NewDisplayPreferencesStore(db, logger)
+		if err != nil {
+			logger.Warnf("DisplayPreferencesStore init failed: %v (display preferences disabled)", err)
+		} else {
+			displayPrefs = dps
+		}
 		hls, err := NewHiddenLibraryStore(db, logger)
 		if err != nil {
 			logger.Warnf("HiddenLibraryStore init failed: %v (home library hiding disabled)", err)
@@ -99,6 +107,7 @@ func NewApp() (*App, error) {
 		UserStore:       userStore,
 		WatchStore:      watchStore,
 		PlaybackHistory: playbackHistory,
+		DisplayPrefs:    displayPrefs,
 		HiddenLibraries: hiddenLibraries,
 		libraryCache:    newUpstreamLibraryCache(),
 		PlaybackLimiter: NewPlaybackLimiter(),
