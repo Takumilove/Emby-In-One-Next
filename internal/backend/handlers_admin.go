@@ -20,9 +20,11 @@ type adminUpstreamInput struct {
 	AuthType            *string   `json:"authType"`
 	PlaybackMode        *string   `json:"playbackMode"`
 	SpoofClient         *string   `json:"spoofClient"`
+	UAProfileID         *string   `json:"uaProfileId"`
 	FollowRedirects     *bool     `json:"followRedirects"`
 	ProxyID             *string   `json:"proxyId"`
 	PriorityMetadata    *bool     `json:"priorityMetadata"`
+	AggregationDisabled *bool     `json:"aggregationDisabled"`
 	DirectRedirect      *bool     `json:"directRedirect"`
 	PagedScan           *bool     `json:"pagedScan"`
 	CustomUserAgent     *string   `json:"customUserAgent"`
@@ -53,6 +55,49 @@ func (a *App) handleAdminClientInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.Identity.GetInfo())
 }
 
+func (a *App) buildUpstreamDiagnostics(client *UpstreamClient, maxConcurrent int) map[string]any {
+	now := time.Now()
+	var latency any
+	lastCheckedAt := ""
+	lastError := ""
+	backoffUntil := ""
+	backoffReason := ""
+	activeStreams := 0
+	var limitHits int64
+	atConcurrencyLimit := false
+
+	if client != nil {
+		if client.LastLatencyMs >= 0 {
+			latency = client.LastLatencyMs
+		}
+		if !client.LastCheckedAt.IsZero() {
+			lastCheckedAt = client.LastCheckedAt.UTC().Format(time.RFC3339)
+		}
+		lastError = client.LastError
+		if !client.BackoffUntil.IsZero() && now.Before(client.BackoffUntil) {
+			backoffUntil = client.BackoffUntil.UTC().Format(time.RFC3339)
+			backoffReason = client.BackoffReason
+		}
+		if a.PlaybackLimiter != nil {
+			activeStreams, limitHits = a.PlaybackLimiter.ServerStats(client.ID)
+		}
+		if maxConcurrent > 0 && activeStreams >= maxConcurrent {
+			atConcurrencyLimit = true
+		}
+	}
+	return map[string]any{
+		"lastLatencyMs":        latency,
+		"lastCheckedAt":        lastCheckedAt,
+		"lastError":            lastError,
+		"backoffUntil":         backoffUntil,
+		"backoffReason":        backoffReason,
+		"activeStreams":        activeStreams,
+		"maxConcurrent":        maxConcurrent,
+		"concurrencyLimitHits": limitHits,
+		"atConcurrencyLimit":   atConcurrencyLimit,
+	}
+}
+
 func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	clients := a.Upstream.Clients()
@@ -62,14 +107,20 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		if client.Online {
 			online++
 		}
-		upstream = append(upstream, map[string]any{
-			"id":           client.ID,
-			"index":        client.ServerIndex,
-			"name":         client.Name,
-			"url":          sanitizeUpstreamURL(client.BaseURL),
-			"online":       client.Online,
-			"playbackMode": client.Config.PlaybackMode,
-		})
+		diag := a.buildUpstreamDiagnostics(client, client.Config.MaxConcurrent)
+		item := map[string]any{
+			"id":                 client.ID,
+			"index":              client.ServerIndex,
+			"name":               client.Name,
+			"url":                sanitizeUpstreamURL(client.BaseURL),
+			"online":             client.Online,
+			"playbackMode":       client.Config.PlaybackMode,
+			"aggregationEnabled": !client.Config.AggregationDisabled,
+		}
+		for k, v := range diag {
+			item[k] = v
+		}
+		upstream = append(upstream, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":        a.Version,
@@ -87,9 +138,9 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	clients := a.Upstream.Clients()
-	onlineByIndex := map[int]bool{}
+	clientByIndex := map[int]*UpstreamClient{}
 	for _, client := range clients {
-		onlineByIndex[client.ServerIndex] = client.Online
+		clientByIndex[client.ServerIndex] = client
 	}
 	out := make([]map[string]any, 0, len(cfg.Upstream))
 	for index, upstream := range cfg.Upstream {
@@ -98,19 +149,25 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			authType = "apiKey"
 		}
 		streamingURLs := append([]string(nil), upstream.StreamingURLs...)
-		out = append(out, map[string]any{
+		client := clientByIndex[index]
+		online := client != nil && client.Online
+		diag := a.buildUpstreamDiagnostics(client, upstream.MaxConcurrent)
+		item := map[string]any{
 			"id":                  upstream.ID,
 			"index":               index,
 			"name":                upstream.Name,
 			"url":                 sanitizeUpstreamURL(upstream.URL),
 			"username":            upstream.Username,
 			"authType":            authType,
-			"online":              onlineByIndex[index],
+			"online":              online,
 			"playbackMode":        upstream.PlaybackMode,
 			"spoofClient":         upstream.SpoofClient,
+			"uaProfileId":         upstream.UAProfileID,
 			"followRedirects":     upstream.FollowRedirects,
 			"proxyId":             valueOrNil(upstream.ProxyID),
 			"priorityMetadata":    upstream.PriorityMetadata,
+			"aggregationEnabled":  !upstream.AggregationDisabled,
+			"aggregationDisabled": upstream.AggregationDisabled,
 			"directRedirect":      upstream.DirectRedirect,
 			"pagedScan":           upstream.PagedScan,
 			"customUserAgent":     upstream.CustomUserAgent,
@@ -121,7 +178,11 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"maxConcurrent":       upstream.MaxConcurrent,
 			"streamingUrl":        upstream.StreamingURL,
 			"streamingUrls":       streamingURLs,
-		})
+		}
+		for k, v := range diag {
+			item[k] = v
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -140,6 +201,16 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	if err := validateUpstreamDraft(draft); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
+	}
+	if draft.SpoofClient == "resident" {
+		if a.UALibrary == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "UA 身份库不可用"})
+			return
+		}
+		if _, exists := a.UALibrary.GetResident(draft.UAProfileID); !exists {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "指定的常驻 UA 不存在"})
+			return
+		}
 	}
 	validation, err := a.validateUpstreamConnectivity(cfg, draft, len(cfg.Upstream), requestContextFrom(r.Context()))
 	if err != nil {
@@ -205,6 +276,16 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	if draft.SpoofClient == "resident" {
+		if a.UALibrary == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "UA 身份库不可用"})
+			return
+		}
+		if _, exists := a.UALibrary.GetResident(draft.UAProfileID); !exists {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "指定的常驻 UA 不存在"})
+			return
+		}
+	}
 	validation, err := a.validateUpstreamConnectivity(cfg, draft, index, requestContextFrom(r.Context()))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -254,7 +335,7 @@ func (a *App) handleAdminUpstreamReorder(w http.ResponseWriter, r *http.Request)
 	reordered = append(reordered, item)
 	reordered = append(reordered, nextCfg.Upstream[body.ToIndex:]...)
 	nextCfg.Upstream = reordered
-	if err := a.commitConfig(nextCfg); err != nil {
+	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -275,7 +356,7 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 	nextCfg.Upstream = append(nextCfg.Upstream, cfg.Upstream[:index]...)
 	nextCfg.Upstream = append(nextCfg.Upstream, cfg.Upstream[index+1:]...)
 
-	if err := a.commitConfig(nextCfg); err != nil {
+	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -304,6 +385,34 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 	a.invalidateUpstreamLibraryCache(serverID)
 
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+func (a *App) handleAdminUpstreamAggregation(w http.ResponseWriter, r *http.Request) {
+	cfg := a.ConfigStore.Snapshot()
+	index, existing, ok := parsePathUpstream(r, &cfg)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
+		return
+	}
+	var body struct {
+		AggregationEnabled *bool `json:"aggregationEnabled"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || body.AggregationEnabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "aggregationEnabled 必须为布尔值"})
+		return
+	}
+	nextCfg := cfg
+	nextCfg.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
+	nextCfg.Upstream[index].AggregationDisabled = !*body.AggregationEnabled
+	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":            true,
+		"id":                 existing.ID,
+		"aggregationEnabled": *body.AggregationEnabled,
+	})
 }
 
 func (a *App) handleAdminUpstreamReconnect(w http.ResponseWriter, r *http.Request) {
@@ -727,7 +836,7 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "数据库不可用，首页库隐藏未启用"})
 		return
 	}
-	if input.Enabled != nil && !*input.Enabled {
+	if (input.Enabled != nil && !*input.Enabled) || (input.Password != nil && *input.Password != "") {
 		a.Auth.RevokeTokensByUserID(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})

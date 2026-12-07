@@ -142,6 +142,9 @@ func validateUpstreamDraft(draft UpstreamConfig) error {
 	if err := validateSpoofClient(draft.SpoofClient); err != nil {
 		return err
 	}
+	if strings.TrimSpace(draft.SpoofClient) == "resident" && strings.TrimSpace(draft.UAProfileID) == "" {
+		return &httpError{message: "常驻身份模式下必须选择一个常驻 UA"}
+	}
 	if err := validateHTTPURL(draft.URL); err != nil {
 		return err
 	}
@@ -187,6 +190,7 @@ func withRedirectWarning(draft UpstreamConfig, result upstreamValidationResult) 
 
 func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, index int, reqCtx *RequestContext) (upstreamValidationResult, error) {
 	client := newUpstreamClient(cfg, draft, index, a.Logger)
+	client.uaLibrary = a.UALibrary
 	if draft.SpoofClient == "passthrough" && strings.TrimSpace(draft.APIKey) == "" {
 		source, _ := client.resolveIdentityHeaders(reqCtx, a.Identity, nil)
 		if source == "infuse-fallback" {
@@ -207,7 +211,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 		}
 	}
 	if snapshot.LastError != "" {
-		return upstreamValidationResult{}, errors.New(snapshot.LastError)
+		return upstreamValidationResult{}, errors.New(redactURLInError(errors.New(snapshot.LastError)))
 	}
 	return upstreamValidationResult{}, errors.New("上游服务器验证失败")
 }
@@ -363,10 +367,10 @@ func validatePlaybackMode(mode string) error {
 
 func validateSpoofClient(mode string) error {
 	switch strings.TrimSpace(mode) {
-	case "none", "passthrough", "infuse", "custom":
+	case "none", "passthrough", "infuse", "custom", "resident":
 		return nil
 	default:
-		return &httpError{message: "spoofClient 必须为 none、passthrough、infuse 或 custom"}
+		return &httpError{message: "spoofClient 必须为 none、passthrough、infuse、custom 或 resident"}
 	}
 }
 
@@ -433,6 +437,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.SpoofClient != nil {
 			dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
 		}
+		if body.UAProfileID != nil {
+			dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
+		}
 		if body.FollowRedirects != nil {
 			dst.FollowRedirects = *body.FollowRedirects
 		}
@@ -441,6 +448,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		}
 		if body.PriorityMetadata != nil {
 			dst.PriorityMetadata = *body.PriorityMetadata
+		}
+		if body.AggregationDisabled != nil {
+			dst.AggregationDisabled = *body.AggregationDisabled
 		}
 		if body.DirectRedirect != nil {
 			dst.DirectRedirect = *body.DirectRedirect
@@ -493,6 +503,12 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.SpoofClient != nil {
 		dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
+		if dst.SpoofClient != "resident" {
+			dst.UAProfileID = ""
+		}
+	}
+	if body.UAProfileID != nil {
+		dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
 	}
 	if body.FollowRedirects != nil {
 		dst.FollowRedirects = *body.FollowRedirects
@@ -502,6 +518,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.PriorityMetadata != nil {
 		dst.PriorityMetadata = *body.PriorityMetadata
+	}
+	if body.AggregationDisabled != nil {
+		dst.AggregationDisabled = *body.AggregationDisabled
 	}
 	if body.DirectRedirect != nil {
 		dst.DirectRedirect = *body.DirectRedirect

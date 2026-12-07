@@ -58,6 +58,9 @@ func StableUpstreamKey(upstream UpstreamConfig) string {
 	if spoofClient == "" {
 		spoofClient = "none"
 	}
+	if spoofClient == "resident" && strings.TrimSpace(upstream.UAProfileID) != "" {
+		return baseURL + "|" + name + "|" + spoofClient + "|" + strings.TrimSpace(upstream.UAProfileID)
+	}
 	return baseURL + "|" + name + "|" + spoofClient
 }
 

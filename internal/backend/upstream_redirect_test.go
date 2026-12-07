@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -193,9 +194,49 @@ func TestUpstreamConnectFailureDoesNotLeakToken(t *testing.T) {
 // The refused redirect stays identifiable through the redaction wrapper, and the
 // wrapper keeps errors.Is working for the cancellation checks handlers rely on.
 func TestUpstreamRedirectPolicyShape(t *testing.T) {
-	if redirectPolicy(true) != nil {
-		t.Fatalf("following must be delegated to net/http by leaving CheckRedirect nil")
+	followCheck := redirectPolicy(true)
+	if followCheck == nil {
+		t.Fatalf("following must install a cross-host credential stripping CheckRedirect")
 	}
+
+	originURL, _ := url.Parse("http://origin.example.com/Items")
+	sameOriginNext, _ := url.Parse("http://origin.example.com/redirected?api_key=keep")
+	sameReq := &http.Request{Method: http.MethodGet, URL: sameOriginNext, Header: http.Header{"X-Emby-Token": {"up-tok"}}}
+	if err := followCheck(sameReq, []*http.Request{{Method: http.MethodGet, URL: originURL}}); err != nil {
+		t.Fatalf("same-origin redirect unexpected error: %v", err)
+	}
+	if sameReq.Header.Get("X-Emby-Token") != "up-tok" || sameReq.URL.Query().Get("api_key") != "keep" {
+		t.Fatalf("same-origin redirect stripped credentials unexpectedly")
+	}
+
+	crossOriginNext, _ := url.Parse("https://other.example.net/file?api_key=leak&keep=1")
+	crossReq := &http.Request{
+		Method: http.MethodGet,
+		URL:    crossOriginNext,
+		Header: http.Header{
+			"X-Emby-Token":         {"up-tok"},
+			"X-Emby-Authorization": {"MediaBrowser Token=\"up-tok\""},
+			"Authorization":        {"Bearer up-tok"},
+			"Cookie":               {"sid=abc"},
+		},
+	}
+	if err := followCheck(crossReq, []*http.Request{{Method: http.MethodGet, URL: originURL}}); err != nil {
+		t.Fatalf("cross-origin GET redirect unexpected error: %v", err)
+	}
+	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "Cookie"} {
+		if crossReq.Header.Get(h) != "" {
+			t.Fatalf("cross-origin redirect kept header %s", h)
+		}
+	}
+	if crossReq.URL.Query().Get("api_key") != "" || crossReq.URL.Query().Get("keep") != "1" {
+		t.Fatalf("cross-origin redirect query = %q, want keep=1 without api_key", crossReq.URL.RawQuery)
+	}
+
+	via10 := make([]*http.Request, 10)
+	if err := followCheck(sameReq, via10); err == nil {
+		t.Fatalf("expected redirect limit error after 10 hops")
+	}
+
 	check := redirectPolicy(false)
 	if check == nil {
 		t.Fatalf("not following must install a CheckRedirect")

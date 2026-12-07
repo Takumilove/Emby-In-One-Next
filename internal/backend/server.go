@@ -17,6 +17,7 @@ type App struct {
 	Logger          *Logger
 	IDStore         *IDStore
 	Identity        *ClientIdentityService
+	UALibrary       *UALibraryService
 	Auth            *AuthManager
 	Upstream        *UpstreamPool
 	UserStore       *UserStore
@@ -46,11 +47,13 @@ func NewApp() (*App, error) {
 		return nil, err
 	}
 	identity := NewClientIdentityServiceFromDetectedConfig()
+	uaLibrary := NewUALibraryService(cfg.DataDir, logger)
 	auth, err := NewAuthManager(configStore, identity, logger)
 	if err != nil {
 		return nil, err
 	}
 	upstream := NewUpstreamPool(cfg, logger)
+	upstream.SetUALibrary(uaLibrary)
 	upstream.LoginAll()
 
 	var userStore *UserStore
@@ -82,6 +85,7 @@ func NewApp() (*App, error) {
 		Logger:          logger,
 		IDStore:         idStore,
 		Identity:        identity,
+		UALibrary:       uaLibrary,
 		Auth:            auth,
 		Upstream:        upstream,
 		UserStore:       userStore,

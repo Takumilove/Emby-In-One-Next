@@ -58,7 +58,7 @@ func (a *App) resolveRouteID(id string) *routeResolution {
 	}
 	// Try primary instance first
 	client := a.Upstream.ClientByID(resolved.ServerID)
-	if client != nil && client.IsOnline() {
+	if client != nil && client.IsOnline() && a.isServerAggregationEnabled(client.ID) {
 		return &routeResolution{
 			OriginalID:     resolved.OriginalID,
 			ServerID:       resolved.ServerID,
@@ -66,10 +66,10 @@ func (a *App) resolveRouteID(id string) *routeResolution {
 			OtherInstances: append([]AdditionalInstance(nil), resolved.OtherInstances...),
 		}
 	}
-	// Primary offline — try OtherInstances
+	// Primary offline or aggregation disabled — try OtherInstances
 	for _, other := range resolved.OtherInstances {
 		alt := a.Upstream.ClientByID(other.ServerID)
-		if alt != nil && alt.IsOnline() {
+		if alt != nil && alt.IsOnline() && a.isServerAggregationEnabled(alt.ID) {
 			remaining := make([]AdditionalInstance, 0, len(resolved.OtherInstances))
 			remaining = append(remaining, AdditionalInstance{
 				OriginalID: resolved.OriginalID,
@@ -97,7 +97,7 @@ func (a *App) resolveRouteID(id string) *routeResolution {
 // dropped here so no handler forwards a request to them.
 func (a *App) collectAllowedInstances(reqCtx *RequestContext, resolved *routeResolution) []seriesInstance {
 	instances := buildSeriesInstances(resolved, a.Upstream)
-	if reqCtx == nil || reqCtx.ProxyUser == nil || len(reqCtx.ProxyUser.AllowedServers) == 0 {
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
 		return instances
 	}
 	allowed := instances[:0]

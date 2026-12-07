@@ -47,19 +47,21 @@ type ActiveSession struct {
 }
 
 type PlaybackLimiter struct {
-	mu             sync.Mutex
-	streams        map[streamKey]*streamEntry
-	sessions       map[string]*ActiveSession // 键为 SessionKey (UserID:DeviceID)
-	sessionByID    map[string]*ActiveSession // 键为 ID (随机唯一标识)
-	kickedSessions map[string]time.Time      // 键为 SessionKey -> 封禁过期时间
+	mu              sync.Mutex
+	streams         map[streamKey]*streamEntry
+	sessions        map[string]*ActiveSession // 键为 SessionKey (UserID:DeviceID)
+	sessionByID     map[string]*ActiveSession // 键为 ID (随机唯一标识)
+	kickedSessions  map[string]time.Time      // 键为 SessionKey -> 封禁过期时间
+	serverLimitHits map[string]int64          // 记录每台服务器触及并发上限的拦截次数
 }
 
 func NewPlaybackLimiter() *PlaybackLimiter {
 	return &PlaybackLimiter{
-		streams:        make(map[streamKey]*streamEntry),
-		sessions:       make(map[string]*ActiveSession),
-		sessionByID:    make(map[string]*ActiveSession),
-		kickedSessions: make(map[string]time.Time),
+		streams:         make(map[streamKey]*streamEntry),
+		sessions:        make(map[string]*ActiveSession),
+		sessionByID:     make(map[string]*ActiveSession),
+		kickedSessions:  make(map[string]time.Time),
+		serverLimitHits: make(map[string]int64),
 	}
 }
 
@@ -98,6 +100,7 @@ func (l *PlaybackLimiter) TryStart(userID string, serverID string, itemID string
 	}
 
 	if count >= maxConcurrent {
+		l.serverLimitHits[serverID]++
 		return false
 	}
 
@@ -161,6 +164,7 @@ func (l *PlaybackLimiter) TryStartSession(sess *ActiveSession, serverMaxConcurre
 	if serverMaxConcurrent > 0 {
 		serverCount := l.countActiveForServerLocked(sess.ServerID)
 		if serverCount >= serverMaxConcurrent {
+			l.serverLimitHits[sess.ServerID]++
 			return false, fmt.Sprintf("已达到服务器最大同时播放数限制 (%d)", serverMaxConcurrent)
 		}
 	}
@@ -380,6 +384,16 @@ func (l *PlaybackLimiter) countActiveForUserLocked(userID string) int {
 		}
 	}
 	return count
+}
+
+// ServerStats 返回指定上游当前的活跃播放数及累计触及并发上限次数。
+func (l *PlaybackLimiter) ServerStats(serverID string) (int, int64) {
+	if l == nil || serverID == "" {
+		return 0, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.countActiveForServerLocked(serverID), l.serverLimitHits[serverID]
 }
 
 // CountForServer 统计指定服务器的活跃流数量

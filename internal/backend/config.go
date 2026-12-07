@@ -63,9 +63,11 @@ type UpstreamConfig struct {
 	APIKey              string
 	PlaybackMode        string
 	SpoofClient         string
+	UAProfileID         string
 	FollowRedirects     bool
 	ProxyID             string
 	PriorityMetadata    bool
+	AggregationDisabled bool
 	StreamingURL        string   // first entry of StreamingURLs; kept as the single-value view
 	StreamingURLs       []string // ordered stream bases: [0] primary, [1:] fallbacks
 	CustomUserAgent     string
@@ -536,12 +538,16 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.PlaybackMode = parseStringValue(value)
 		case "spoofClient":
 			upstream.SpoofClient = parseStringValue(value)
+		case "uaProfileId":
+			upstream.UAProfileID = parseStringValue(value)
 		case "followRedirects":
 			upstream.FollowRedirects = parseBoolValue(value)
 		case "proxyId":
 			upstream.ProxyID = parseStringValue(value)
 		case "priorityMetadata":
 			upstream.PriorityMetadata = parseBoolValue(value)
+		case "aggregationDisabled":
+			upstream.AggregationDisabled = parseBoolValue(value)
 		case "streamingUrl":
 			upstream.StreamingURL = parseStringValue(value)
 		case "streamingUrls":
@@ -646,6 +652,9 @@ func renderConfigYAML(cfg *Config) string {
 			if upstream.SpoofClient != "" && upstream.SpoofClient != "none" {
 				fmt.Fprintf(&b, "    spoofClient: %s\n", yamlStr(upstream.SpoofClient))
 			}
+			if upstream.SpoofClient == "resident" && upstream.UAProfileID != "" {
+				fmt.Fprintf(&b, "    uaProfileId: %s\n", yamlStr(upstream.UAProfileID))
+			}
 			if len(upstream.StreamingURLs) > 1 {
 				fmt.Fprintf(&b, "    streamingUrls: [%s]\n", joinQuoted(upstream.StreamingURLs))
 			} else if len(upstream.StreamingURLs) == 1 {
@@ -676,6 +685,9 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if upstream.PriorityMetadata {
 				fmt.Fprintf(&b, "    priorityMetadata: true\n")
+			}
+			if upstream.AggregationDisabled {
+				fmt.Fprintf(&b, "    aggregationDisabled: true\n")
 			}
 			if upstream.MaxConcurrent > 0 {
 				fmt.Fprintf(&b, "    maxConcurrent: %d\n", upstream.MaxConcurrent)

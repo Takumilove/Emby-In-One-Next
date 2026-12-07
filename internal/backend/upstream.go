@@ -75,19 +75,25 @@ type UpstreamClient struct {
 	BaseURL        string
 	StreamBaseURL  string   // effective stream base: first live entry of StreamBaseURLs
 	StreamBaseURLs []string // ordered stream bases: [0] primary, [1:] fallbacks
-	Online         bool
-	UserID         string
-	AccessToken    string
-	LastError      string
-	Config         UpstreamConfig
-	serverKey      string
-	httpClient     *http.Client
-	transport      http.RoundTripper // per-client transport (shared or proxy-specific)
-	logger         *Logger
-	timeouts       TimeoutsConfig
-	recoveryMu     sync.Mutex
-	lastRecovery   time.Time
-	onAuthError    func(c *UpstreamClient)
+	Online          bool
+	UserID          string
+	AccessToken     string
+	LastError       string
+	BackoffFailures int
+	BackoffUntil    time.Time
+	BackoffReason   string
+	LastLatencyMs   int64
+	LastCheckedAt   time.Time
+	Config          UpstreamConfig
+	serverKey       string
+	httpClient      *http.Client
+	transport       http.RoundTripper // per-client transport (shared or proxy-specific)
+	logger          *Logger
+	timeouts        TimeoutsConfig
+	uaLibrary       *UALibraryService
+	recoveryMu      sync.Mutex
+	lastRecovery    time.Time
+	onAuthError     func(c *UpstreamClient)
 	// streamFailures tracks per-stream-base connect-level failure times for
 	// liveness marking; guarded by mu. A base marked dead is skipped by
 	// streamBaseCandidates until streamFailureCooldown passes.
@@ -95,11 +101,12 @@ type UpstreamClient struct {
 }
 
 type UpstreamPool struct {
-	mu       sync.RWMutex
-	clients  []*UpstreamClient
-	logger   *Logger
-	identity *ClientIdentityService
-	health   *healthCheckRunner
+	mu        sync.RWMutex
+	clients   []*UpstreamClient
+	logger    *Logger
+	identity  *ClientIdentityService
+	uaLibrary *UALibraryService
+	health    *healthCheckRunner
 }
 
 func NewUpstreamPool(cfg Config, logger *Logger) *UpstreamPool {
@@ -142,6 +149,7 @@ func (p *UpstreamPool) LoginAll() {
 func (p *UpstreamPool) Reload(cfg Config) {
 	p.mu.RLock()
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
+	uaLib := p.uaLibrary
 	p.mu.RUnlock()
 
 	oldByKey := make(map[string]*UpstreamClient, len(oldClients))
@@ -155,12 +163,21 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		newClient.uaLibrary = uaLib
 		if old, ok := oldByKey[newClient.serverKey]; ok {
 			old.mu.RLock()
 			newClient.AccessToken = old.AccessToken
 			newClient.UserID = old.UserID
 			newClient.Online = old.Online
 			newClient.LastError = old.LastError
+			newClient.LastLatencyMs = old.LastLatencyMs
+			newClient.LastCheckedAt = old.LastCheckedAt
+			// 仅当凭据与身份配置未变时保留退避状态，修改凭据或身份后立即解除退避
+			if sameUpstreamAuthProfile(old.Config, upstream) {
+				newClient.BackoffFailures = old.BackoffFailures
+				newClient.BackoffUntil = old.BackoffUntil
+				newClient.BackoffReason = old.BackoffReason
+			}
 			old.mu.RUnlock()
 		}
 		clients = append(clients, newClient)
@@ -201,6 +218,14 @@ func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
 	}
 	c.lastRecovery = time.Now()
 	c.recoveryMu.Unlock()
+	if c.isInAuthBackoff(time.Now()) {
+		if p.logger != nil {
+			until, reason := c.backoffState(time.Now())
+			p.logger.Warnf("[%s] 上游处于退避窗口（reason=%s, until=%s），跳过自动重登", c.Name, reason, until.Format(time.RFC3339))
+		}
+		c.setOffline("upstream auth in backoff")
+		return
+	}
 	if !p.canAttemptPassthroughLogin(c) {
 		if p.logger != nil {
 			p.logger.Warnf("[%s] Upstream auth error but passthrough recovery skipped — waiting for real client", c.Name)
@@ -301,6 +326,7 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		BaseURL:        baseURL,
 		StreamBaseURL:  streamBases[0],
 		StreamBaseURLs: streamBases,
+		LastLatencyMs:  -1,
 		Config:         upstream,
 		serverKey:      StableUpstreamKey(upstream),
 		httpClient: &http.Client{
@@ -391,6 +417,7 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 	if client == nil {
 		return nil
 	}
+	client.clearAuthBackoff()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -407,6 +434,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 	if client == nil {
 		return nil
 	}
+	client.clearAuthBackoff()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -449,6 +477,37 @@ func (p *UpstreamPool) OnlineClients() []*UpstreamClient {
 	return out
 }
 
+func (p *UpstreamPool) SetUALibrary(lib *UALibraryService) {
+	p.mu.Lock()
+	p.uaLibrary = lib
+	clients := append([]*UpstreamClient(nil), p.clients...)
+	p.mu.Unlock()
+	for _, c := range clients {
+		if c != nil {
+			c.mu.Lock()
+			c.uaLibrary = lib
+			c.mu.Unlock()
+		}
+	}
+}
+
+func (p *UpstreamPool) uaLibraryService() *UALibraryService {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.uaLibrary
+}
+
+func sameUpstreamAuthProfile(a, b UpstreamConfig) bool {
+	return strings.TrimRight(strings.TrimSpace(a.URL), "/") == strings.TrimRight(strings.TrimSpace(b.URL), "/") &&
+		a.Username == b.Username &&
+		a.Password == b.Password &&
+		strings.TrimSpace(a.APIKey) == strings.TrimSpace(b.APIKey) &&
+		a.SpoofClient == b.SpoofClient &&
+		a.UAProfileID == b.UAProfileID &&
+		a.CustomUserAgent == b.CustomUserAgent &&
+		a.ProxyID == b.ProxyID
+}
+
 func (p *UpstreamPool) identityService() *ClientIdentityService {
 	p.mu.RLock()
 	identity := p.identity
@@ -484,6 +543,7 @@ func (p *UpstreamPool) retryOfflinePassthrough(token string, headers http.Header
 		if client == nil || client.Config.SpoofClient != "passthrough" || client.IsOnline() {
 			continue
 		}
+		client.clearAuthBackoff()
 		client.loginWithHeaders(context.Background(), nil, identity, cloneHeader(headers))
 	}
 }
@@ -492,22 +552,28 @@ func (c *UpstreamClient) snapshot() UpstreamClient {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return UpstreamClient{
-		ID:             c.ID,
-		ServerIndex:    c.ServerIndex,
-		Name:           c.Name,
-		BaseURL:        c.BaseURL,
-		StreamBaseURL:  c.StreamBaseURL,
-		StreamBaseURLs: append([]string(nil), c.StreamBaseURLs...),
-		Online:         c.Online,
-		UserID:         c.UserID,
-		AccessToken:    c.AccessToken,
-		LastError:      c.LastError,
-		Config:         c.Config,
-		serverKey:      c.serverKey,
-		httpClient:     c.httpClient,
-		transport:      c.transport,
-		logger:         c.logger,
-		timeouts:       c.timeouts,
+		ID:              c.ID,
+		ServerIndex:     c.ServerIndex,
+		Name:            c.Name,
+		BaseURL:         c.BaseURL,
+		StreamBaseURL:   c.StreamBaseURL,
+		StreamBaseURLs:  append([]string(nil), c.StreamBaseURLs...),
+		Online:          c.Online,
+		UserID:          c.UserID,
+		AccessToken:     c.AccessToken,
+		LastError:       c.LastError,
+		BackoffFailures: c.BackoffFailures,
+		BackoffUntil:    c.BackoffUntil,
+		BackoffReason:   c.BackoffReason,
+		LastLatencyMs:   c.LastLatencyMs,
+		LastCheckedAt:   c.LastCheckedAt,
+		Config:          c.Config,
+		serverKey:       c.serverKey,
+		httpClient:      c.httpClient,
+		transport:       c.transport,
+		logger:          c.logger,
+		timeouts:        c.timeouts,
+		uaLibrary:       c.uaLibrary,
 	}
 }
 
@@ -573,6 +639,9 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			c.recordAuthBackoff(resp.StatusCode, resp.Header.Get("Retry-After"))
+		}
 		if c.logger != nil {
 			c.logger.Errorf("[%s] Login failed: %s", c.Name, resp.Status)
 			if c.Config.SpoofClient == "passthrough" && (resp.StatusCode == 401 || resp.StatusCode == 403) {
@@ -624,6 +693,9 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			c.recordAuthBackoff(resp.StatusCode, resp.Header.Get("Retry-After"))
+		}
 		if c.logger != nil {
 			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, resp.Status)
 		}
@@ -659,13 +731,20 @@ func (c *UpstreamClient) setOnline(token, userID string) {
 	c.UserID = userID
 	c.Online = true
 	c.LastError = ""
+	c.BackoffFailures = 0
+	c.BackoffUntil = time.Time{}
+	c.BackoffReason = ""
 }
 
 func (c *UpstreamClient) setOffline(message string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.Online = false
-	c.LastError = message
+	if message != "" {
+		c.LastError = redactURLInError(errors.New(message))
+	} else {
+		c.LastError = ""
+	}
 }
 
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {
@@ -793,18 +872,57 @@ func isRedirectStatus(status int) bool {
 	return false
 }
 
-// redirectPolicy returns the redirect handling for an upstream. Following is the
-// default and is delegated to net/http, which caps the chain at 10 hops; passing
-// nil keeps exactly that. When the administrator turns following off, the request
-// stops at the upstream's redirect and is reported as an upstream failure: the
-// proxy never hands an upstream redirect target to the client as a successful
-// response, because that target can carry the upstream's own credentials.
+// redirectPolicy 控制上游重定向策略。禁用时立即停止并报错；启用时在跨协议或跨主机跳转前
+// 剥离上游凭据（X-Emby-Token / Authorization / Cookie / query api_key）并拦截跨源 307/308 POST 重放。
 func redirectPolicy(follow bool) func(*http.Request, []*http.Request) error {
-	if follow {
+	if !follow {
+		return func(*http.Request, []*http.Request) error {
+			return errUpstreamRedirectNotFollowed
+		}
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) == 0 || req == nil || req.URL == nil {
+			return nil
+		}
+		prev := via[len(via)-1]
+		if prev == nil || prev.URL == nil {
+			return nil
+		}
+		sameOrigin := strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) && strings.EqualFold(prev.URL.Host, req.URL.Host)
+		if sameOrigin {
+			return nil
+		}
+		// 阻止 307/308 跨源重放带请求体的登录等 POST 请求
+		if req.Method == http.MethodPost && req.GetBody != nil {
+			return errors.New("cross-origin POST redirect blocked")
+		}
+		req.Header.Del("X-Emby-Token")
+		req.Header.Del("X-Emby-Authorization")
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		stripSensitiveRedirectQuery(req.URL)
 		return nil
 	}
-	return func(*http.Request, []*http.Request) error {
-		return errUpstreamRedirectNotFollowed
+}
+
+func stripSensitiveRedirectQuery(target *url.URL) {
+	if target == nil || target.RawQuery == "" {
+		return
+	}
+	values := target.Query()
+	changed := false
+	for key := range values {
+		lower := strings.ToLower(key)
+		if lower == "api_key" || lower == "apikey" || lower == "x-emby-token" {
+			values.Del(key)
+			changed = true
+		}
+	}
+	if changed {
+		target.RawQuery = values.Encode()
 	}
 }
 
@@ -1027,6 +1145,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	// This is a reverse proxy forwarding client requests to admin-configured upstream Emby
 	// servers. The base URL (c.BaseURL/c.StreamBaseURL) is set by the administrator.
 	// User-controlled path segments are inherent to proxy functionality.
+	start := time.Now()
 	resp, doErr := client.Do(request) // CodeQL: intentional proxy forwarding to admin-configured upstream
 	if doErr != nil {
 		if c.logger != nil {
@@ -1038,6 +1157,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		// the client, so the wrapped message is redacted here rather than at each
 		// of them; Unwrap keeps errors.Is/As working for cancellation checks.
 		return nil, &redactedError{err: doErr}
+	}
+	if !stream {
+		c.recordRequestLatency(time.Since(start))
 	}
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, formatOutboundURLForLog(preparedURL.url.String()), resp.StatusCode)
@@ -1088,6 +1210,20 @@ func (c *UpstreamClient) resolveIdentityHeaders(reqCtx *RequestContext, identity
 		}
 		return "infuse-fallback", mergePassthroughHeaders(http.Header{})
 	}
+	if c.Config.SpoofClient == "resident" {
+		c.mu.RLock()
+		uaLib := c.uaLibrary
+		c.mu.RUnlock()
+		if uaLib != nil {
+			if profile, ok := uaLib.GetResident(c.Config.UAProfileID); ok {
+				return "resident", profile.ToHeader()
+			}
+		}
+		if c.logger != nil {
+			c.logger.Warnf("[%s] 未找到绑定常驻 UA (id=%s)，回退空请求头", c.Name, c.Config.UAProfileID)
+		}
+		return "resident-missing", headers
+	}
 	profile := embyClientHeaders
 	if spoofed, ok := spoofProfiles[c.Config.SpoofClient]; ok {
 		profile = spoofed
@@ -1114,9 +1250,31 @@ func (c *UpstreamClient) requestHeaders(reqCtx *RequestContext, identity *Client
 	if c.Config.SpoofClient == "passthrough" {
 		return c.passthroughRequestHeaders(reqCtx, identity)
 	}
+	if c.Config.SpoofClient == "resident" {
+		return c.residentRequestHeaders(reqCtx, identity)
+	}
 	headers := c.identityHeaders(reqCtx, identity)
 	if snapshot := c.authSnapshot(); snapshot.AccessToken != "" {
 		headers.Set("X-Emby-Token", snapshot.AccessToken)
+	}
+	return headers
+}
+
+// residentRequestHeaders 组装常驻 UA 模式的出站请求头，并附带与快照一致的规范认证头。
+func (c *UpstreamClient) residentRequestHeaders(reqCtx *RequestContext, identity *ClientIdentityService) http.Header {
+	_, headers := c.resolveIdentityHeaders(reqCtx, identity, nil)
+	snapshot := c.authSnapshot()
+	if snapshot.AccessToken != "" {
+		headers.Set("X-Emby-Token", snapshot.AccessToken)
+	}
+	if snapshot.UserID != "" || headers.Get("X-Emby-Client") != "" || headers.Get("X-Emby-Device-Id") != "" {
+		headers.Set("X-Emby-Authorization", canonicalAuthorizationHeader(
+			snapshot.UserID,
+			headers.Get("X-Emby-Device-Name"),
+			headers.Get("X-Emby-Device-Id"),
+			headers.Get("X-Emby-Client-Version"),
+			headers.Get("X-Emby-Client"),
+		))
 	}
 	return headers
 }

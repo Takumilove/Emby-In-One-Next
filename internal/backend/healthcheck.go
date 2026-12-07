@@ -110,6 +110,14 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 				continue
 			}
 		}
+		// 处于认证或限流退避窗口内的节点跳过本轮健康重登，避免触发上游风控
+		if client.isInAuthBackoff(time.Now()) {
+			if logger != nil {
+				until, reason := client.backoffState(time.Now())
+				logger.Debugf("[%s] 健康检查跳过：处于退避期（reason=%s, until=%s）", client.Name, reason, until.Format(time.RFC3339))
+			}
+			continue
+		}
 		offline++
 		if logger != nil {
 			logger.Debugf("[%s] Health check: offline, attempting re-login...", client.Name)

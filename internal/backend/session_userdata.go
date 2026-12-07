@@ -457,7 +457,7 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	reqCtx := requestContextFrom(r.Context())
-	if !a.isServerAllowed(reqCtx, serverID) {
+	if !a.isServerAuthorizedOnly(reqCtx, serverID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
@@ -519,7 +519,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		return
 	}
 	reqCtx := requestContextFrom(r.Context())
-	if !a.isServerAllowed(reqCtx, serverID) {
+	if !a.isServerAuthorizedOnly(reqCtx, serverID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
@@ -608,10 +608,22 @@ func (a *App) handleUserPlayingItemStop(w http.ResponseWriter, r *http.Request) 
 func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, method string) {
 	resolved := a.resolveRouteID(r.PathValue("itemId"))
 	if resolved == nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"message": "Item not found"})
+		// 若原节点已暂停聚合，停止播放清理请求仍需按纯授权查找节点以释放会话
+		if method == http.MethodDelete {
+			if raw := a.IDStore.ResolveVirtualID(r.PathValue("itemId")); raw != nil {
+				if c := a.Upstream.ClientByID(raw.ServerID); c != nil && c.IsOnline() && a.isServerAuthorizedOnly(requestContextFrom(r.Context()), raw.ServerID) {
+					resolved = &routeResolution{OriginalID: raw.OriginalID, ServerID: raw.ServerID, Client: c}
+				}
+			}
+		}
+		if resolved == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "Item not found"})
+			return
+		}
+	} else if method != http.MethodDelete && !a.requireServerAccess(w, r, resolved) {
 		return
-	}
-	if !a.requireServerAccess(w, r, resolved) {
+	} else if method == http.MethodDelete && !a.isServerAuthorizedOnly(requestContextFrom(r.Context()), resolved.ServerID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
 	query := cloneValues(r.URL.Query())

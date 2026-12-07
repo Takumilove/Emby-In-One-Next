@@ -205,6 +205,23 @@ func (s *UserStore) ContainsUserID(value string) bool {
 	return ok
 }
 
+// LiveGrants 实时读取用户的启用状态与允许访问的服务器列表，避免已签发令牌沿用过期的权限快照。
+func (s *UserStore) LiveGrants(id string) (enabled bool, allowedServers []string, found bool) {
+	if s == nil || id == "" {
+		return false, nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	user, ok := s.users[id]
+	if !ok {
+		return false, nil, false
+	}
+	if len(user.AllowedServers) > 0 {
+		allowedServers = append([]string(nil), user.AllowedServers...)
+	}
+	return user.Enabled, allowedServers, true
+}
+
 func (s *UserStore) Get(id string) *User {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

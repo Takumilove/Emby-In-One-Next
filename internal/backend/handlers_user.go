@@ -123,6 +123,9 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		if token, _ := result["AccessToken"].(string); token != "" {
 			if hasPassthroughIdentity(r.Header) {
 				a.Identity.SetCaptured(token, r.Header)
+				if a.UALibrary != nil {
+					a.UALibrary.RecordCapture(r.Header)
+				}
 			}
 		}
 		if a.Logger != nil {

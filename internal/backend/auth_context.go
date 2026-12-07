@@ -28,6 +28,15 @@ func (a *App) withContext(next http.HandlerFunc) http.HandlerFunc {
 		var proxyUser *tokenInfo
 		if token != "" {
 			proxyUser = a.Auth.ValidateToken(token)
+			// 普通用户每次请求实时核对启用状态与允许访问的服务器列表
+			if proxyUser != nil && proxyUser.Role == "user" && a.UserStore != nil {
+				enabled, allowedServers, found := a.UserStore.LiveGrants(proxyUser.UserID)
+				if !found || !enabled {
+					proxyUser = nil
+				} else {
+					proxyUser.AllowedServers = allowedServers
+				}
+			}
 		}
 		ctx := context.WithValue(r.Context(), requestContextKey{}, &RequestContext{
 			Headers:           r.Header.Clone(),
@@ -70,32 +79,22 @@ func requestContextFrom(ctx context.Context) *RequestContext {
 	return reqCtx
 }
 
-// allowedClients returns only the online upstream clients that the
-// current user is permitted to access. Admin users see all online servers.
-func (a *App) allowedClients(reqCtx *RequestContext) []*UpstreamClient {
-	all := a.Upstream.OnlineClients()
-	if reqCtx == nil || reqCtx.ProxyUser == nil {
-		return nil
+// isServerAggregationEnabled 判断指定上游节点是否开启参与聚合。
+func (a *App) isServerAggregationEnabled(serverID string) bool {
+	if serverID == "" || a.ConfigStore == nil {
+		return true
 	}
-	if len(reqCtx.ProxyUser.AllowedServers) == 0 {
-		return all
-	}
-	allowed := make(map[string]bool, len(reqCtx.ProxyUser.AllowedServers))
-	for _, id := range reqCtx.ProxyUser.AllowedServers {
-		allowed[id] = true
-	}
-	filtered := make([]*UpstreamClient, 0, len(all))
-	for _, c := range all {
-		if allowed[c.ID] {
-			filtered = append(filtered, c)
+	cfg := a.ConfigStore.Snapshot()
+	for _, u := range cfg.Upstream {
+		if u.ID == serverID {
+			return !u.AggregationDisabled
 		}
 	}
-	return filtered
+	return true
 }
 
-// isServerAllowed checks whether the current user is allowed to access the
-// upstream server with the given ID. Returns true for admin users (nil AllowedServers).
-func (a *App) isServerAllowed(reqCtx *RequestContext, serverID string) bool {
+// isServerAuthorizedOnly 仅校验用户对该上游节点的访问授权（不检查聚合开关），用于清理已在途会话。
+func (a *App) isServerAuthorizedOnly(reqCtx *RequestContext, serverID string) bool {
 	if reqCtx == nil || reqCtx.ProxyUser == nil {
 		return false
 	}
@@ -108,6 +107,38 @@ func (a *App) isServerAllowed(reqCtx *RequestContext, serverID string) bool {
 		}
 	}
 	return false
+}
+
+// allowedClients returns only the online upstream clients that the
+// current user is permitted to access and that participate in aggregation.
+func (a *App) allowedClients(reqCtx *RequestContext) []*UpstreamClient {
+	all := a.Upstream.OnlineClients()
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		return nil
+	}
+	var allowed map[string]bool
+	if len(reqCtx.ProxyUser.AllowedServers) > 0 {
+		allowed = make(map[string]bool, len(reqCtx.ProxyUser.AllowedServers))
+		for _, id := range reqCtx.ProxyUser.AllowedServers {
+			allowed[id] = true
+		}
+	}
+	filtered := make([]*UpstreamClient, 0, len(all))
+	for _, c := range all {
+		if !a.isServerAggregationEnabled(c.ID) {
+			continue
+		}
+		if allowed == nil || allowed[c.ID] {
+			filtered = append(filtered, c)
+		}
+	}
+	return filtered
+}
+
+// isServerAllowed checks whether the current user is allowed to access the
+// upstream server with the given ID and whether that server participates in aggregation.
+func (a *App) isServerAllowed(reqCtx *RequestContext, serverID string) bool {
+	return a.isServerAuthorizedOnly(reqCtx, serverID) && a.isServerAggregationEnabled(serverID)
 }
 
 // requireServerAccess writes a 403 response and returns false when the current
