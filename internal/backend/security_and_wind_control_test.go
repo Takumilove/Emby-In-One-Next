@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,14 +151,19 @@ func TestUpstreamAggregationToggleNoReloginAndFallback(t *testing.T) {
 }
 
 func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
+	var seenMu sync.Mutex
 	var seenUA, seenClient, seenDeviceID string
+	var loginCount atomic.Int32
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			seenMu.Lock()
 			seenUA = r.Header.Get("User-Agent")
 			seenClient = r.Header.Get("X-Emby-Client")
 			seenDeviceID = r.Header.Get("X-Emby-Device-Id")
+			seenMu.Unlock()
+			loginCount.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-ua", "User": map[string]any{"Id": "u-ua"}})
 		default:
 			http.NotFound(w, r)
@@ -166,10 +172,9 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 	defer upstream.Close()
 
 	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
-		adminToken := loginToken(t, handler, "secret")
 		serverID := app.Upstream.Clients()[0].ID
 
-		// 模拟真实管理员客户端登录以采集 UA
+		// 用 Hills Lite 作为管理员首个真实客户端登录，触发采集并自动种子化常驻身份
 		loginReq := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName",
 			strings.NewReader(`{"Username":"admin","Pw":"secret"}`))
 		loginReq.Header.Set("Content-Type", "application/json")
@@ -181,8 +186,15 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 		loginRR := httptest.NewRecorder()
 		handler.ServeHTTP(loginRR, loginReq)
 		if loginRR.Code != http.StatusOK {
-			t.Fatalf("admin client login failed: %d", loginRR.Code)
+			t.Fatalf("admin client login failed: %d body=%s", loginRR.Code, loginRR.Body.String())
 		}
+		var loginResp struct {
+			AccessToken string `json:"AccessToken"`
+		}
+		if err := json.Unmarshal(loginRR.Body.Bytes(), &loginResp); err != nil || loginResp.AccessToken == "" {
+			t.Fatalf("missing admin AccessToken in login response: err=%v body=%s", err, loginRR.Body.String())
+		}
+		adminToken := loginResp.AccessToken
 
 		// 检查自动种子化的常驻身份和最近采集记录
 		rr := doJSONRequest(t, handler, http.MethodGet, "/admin/api/ua", nil, adminToken)
@@ -211,10 +223,15 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 			t.Fatalf("assign resident UA failed: %d body=%s", rr.Code, rr.Body.String())
 		}
 		waitForCondition(t, 2*time.Second, func() bool {
+			seenMu.Lock()
+			defer seenMu.Unlock()
 			return seenClient == "Hills Lite" && seenDeviceID == "hills-dev-001"
 		}, "resident UA headers applied on upstream reconnect")
-		if seenUA != "HillsLite/1.9.0" {
-			t.Fatalf("upstream User-Agent = %q, want HillsLite/1.9.0", seenUA)
+		seenMu.Lock()
+		gotUA := seenUA
+		seenMu.Unlock()
+		if gotUA != "HillsLite/1.9.0" {
+			t.Fatalf("upstream User-Agent = %q, want HillsLite/1.9.0", gotUA)
 		}
 
 		// 绑定期间禁止删除，返回 409
@@ -223,12 +240,16 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 			t.Fatalf("expected 409 deleting bound resident UA, got %d body=%s", rr.Code, rr.Body.String())
 		}
 
-		// 解绑后允许删除
+		// 解绑后等待后台重连完成再删除，避免测试清理期并发读写临时目录
+		beforeUnassign := loginCount.Load()
 		rr = doJSONRequest(t, handler, http.MethodPost, "/admin/api/ua/resident/"+residentID+"/assignments",
 			map[string]any{"serverIds": []string{}}, adminToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("unassign resident UA failed: %d", rr.Code)
 		}
+		waitForCondition(t, 2*time.Second, func() bool {
+			return loginCount.Load() > beforeUnassign
+		}, "upstream reconnect after unassigning resident UA")
 		rr = doJSONRequest(t, handler, http.MethodDelete, "/admin/api/ua/resident/"+residentID, nil, adminToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("delete unassigned resident UA failed: %d body=%s", rr.Code, rr.Body.String())
