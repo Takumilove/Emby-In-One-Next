@@ -153,7 +153,6 @@ func TestUpstreamAggregationToggleNoReloginAndFallback(t *testing.T) {
 func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 	var seenMu sync.Mutex
 	var seenUA, seenClient, seenDeviceID string
-	var loginCount atomic.Int32
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -163,7 +162,6 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 			seenClient = r.Header.Get("X-Emby-Client")
 			seenDeviceID = r.Header.Get("X-Emby-Device-Id")
 			seenMu.Unlock()
-			loginCount.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-ua", "User": map[string]any{"Id": "u-ua"}})
 		default:
 			http.NotFound(w, r)
@@ -240,16 +238,12 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 			t.Fatalf("expected 409 deleting bound resident UA, got %d body=%s", rr.Code, rr.Body.String())
 		}
 
-		// 解绑后等待后台重连完成再删除，避免测试清理期并发读写临时目录
-		beforeUnassign := loginCount.Load()
+		// 解绑后切回 passthrough 模式（跳过上游重登），此时应允许删除常驻身份
 		rr = doJSONRequest(t, handler, http.MethodPost, "/admin/api/ua/resident/"+residentID+"/assignments",
 			map[string]any{"serverIds": []string{}}, adminToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("unassign resident UA failed: %d", rr.Code)
 		}
-		waitForCondition(t, 2*time.Second, func() bool {
-			return loginCount.Load() > beforeUnassign
-		}, "upstream reconnect after unassigning resident UA")
 		rr = doJSONRequest(t, handler, http.MethodDelete, "/admin/api/ua/resident/"+residentID, nil, adminToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("delete unassigned resident UA failed: %d body=%s", rr.Code, rr.Body.String())

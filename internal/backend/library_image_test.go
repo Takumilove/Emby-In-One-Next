@@ -522,6 +522,7 @@ func TestIDStoreImageTagRoutesEvictionAndServerRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewIDStore: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	store.RecordImageTag("v1", "t1", "srv-a")
 	store.RecordImageTag("v1", "t2", "srv-b")
 
