@@ -191,14 +191,20 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 				}
 			}
-			// Rewrite MediaSource.Path for Http protocol and MediaStreams[].DeliveryUrl
+			// Http 协议的 Path 只允许暴露受控相对地址，禁止把上游域名或带凭据的外部直链回传客户端
 			if protocol, _ := mediaSource["Protocol"].(string); protocol == "Http" {
-				if msPath, ok := mediaSource["Path"].(string); ok && msPath != "" {
-					msPath = strings.ReplaceAll(msPath, inst.OriginalID, r.PathValue("itemId"))
-					if originalMSID != "" && originalMSID != inst.OriginalID {
-						msPath = strings.ReplaceAll(msPath, originalMSID, virtualMSID)
+				if directRel, _ := mediaSource["DirectStreamUrl"].(string); directRel != "" {
+					mediaSource["Path"] = directRel
+				} else if msPath, ok := mediaSource["Path"].(string); ok && msPath != "" {
+					if parsedPath, perr := url.Parse(msPath); perr == nil && parsedPath.IsAbs() {
+						delete(mediaSource, "Path")
+					} else {
+						msPath = strings.ReplaceAll(msPath, inst.OriginalID, r.PathValue("itemId"))
+						if originalMSID != "" && originalMSID != inst.OriginalID {
+							msPath = strings.ReplaceAll(msPath, originalMSID, virtualMSID)
+						}
+						mediaSource["Path"] = msPath
 					}
-					mediaSource["Path"] = msPath
 				}
 			}
 			if rawStreams, ok := mediaSource["MediaStreams"].([]any); ok {
@@ -210,6 +216,11 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 								deliveryURL = strings.ReplaceAll(deliveryURL, originalMSID, virtualMSID)
 							}
 							if parsed, err := url.Parse(deliveryURL); err == nil {
+								// 剥离属于上游自身主机的 scheme/host，避免把上游基地址暴露给客户端
+								if parsed.IsAbs() && isClientSelfHost(inst.Client, parsed.Host) {
+									parsed.Scheme = ""
+									parsed.Host = ""
+								}
 								queryValues := parsed.Query()
 								queryValues.Del("api_key")
 								queryValues.Del("ApiKey")
@@ -260,6 +271,18 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		base["MediaSources"] = append(base["MediaSources"].([]any), mediaSource)
 	}
 	writeJSON(w, http.StatusOK, base)
+}
+
+func isClientSelfHost(client *UpstreamClient, host string) bool {
+	if client == nil || host == "" {
+		return false
+	}
+	for _, selfHost := range client.selfHosts() {
+		if strings.EqualFold(selfHost, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func deepCloneMap(source map[string]any) map[string]any {

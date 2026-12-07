@@ -138,6 +138,14 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		for hop := 0; hop < maxStreamRedirectHops && resp != nil && isRedirectStatus(resp.StatusCode); hop++ {
 			target, follow := client.resolveStreamRedirectTarget(resp, r.Host)
 			if !follow {
+				// 禁止将带 userinfo 或泄露上游 AccessToken 的重定向地址直接下发给客户端
+				if hasSensitiveRedirectCredential(target, client.getAccessToken()) {
+					if a.Logger != nil {
+						a.Logger.Warnf("Stream redirect blocked unsafe credential target: itemId=%s target=%s", virtualItemID, formatOutboundURLForLog(target))
+					}
+					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Blocked unsafe upstream redirect credential"})
+					return
+				}
 				if a.Logger != nil {
 					a.Logger.Infof("Stream redirect: itemId=%s -> %d %s (direct to client, hop %d)", virtualItemID, resp.StatusCode, formatOutboundURLForLog(target), hop)
 				}
@@ -213,6 +221,32 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	copyStreamResponseHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// hasSensitiveRedirectCredential 检查重定向目标是否包含 userinfo 或泄露当前上游 AccessToken，防止共享凭据外泄。
+func hasSensitiveRedirectCredential(target, upstreamToken string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(target))
+	if err != nil {
+		return false
+	}
+	if parsed.User != nil {
+		return true
+	}
+	if upstreamToken == "" || parsed.RawQuery == "" {
+		return false
+	}
+	for key, values := range parsed.Query() {
+		lower := strings.ToLower(key)
+		if lower != "api_key" && lower != "apikey" && lower != "token" && lower != "x-emby-token" {
+			continue
+		}
+		for _, v := range values {
+			if v == upstreamToken {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolveStreamTarget returns the client and the original item id to stream from.

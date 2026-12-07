@@ -250,11 +250,7 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 	m.mu.RUnlock()
 	if !ok {
 		if m.logger != nil {
-			short := token
-			if len(short) > 8 {
-				short = short[:8] + "..."
-			}
-			m.logger.Debugf("Token rejected (not found): %s, known tokens=%d", short, knownTokens)
+			m.logger.Debugf("Token rejected (not found), known tokens=%d", knownTokens)
 		}
 		return nil
 	}
@@ -267,14 +263,25 @@ func (m *AuthManager) RevokeToken(token string) bool {
 		return false
 	}
 	m.mu.Lock()
-	_, ok := m.tokens[token]
+	removed, ok := m.tokens[token]
 	if ok {
 		delete(m.tokens, token)
 	}
 	m.mu.Unlock()
 	if ok {
-		m.identity.DeleteCaptured(token)
-		_ = m.save()
+		if err := m.save(); err != nil {
+			// 写盘失败时回滚内存状态，防止重启后令牌复活造成不一致
+			m.mu.Lock()
+			m.tokens[token] = removed
+			m.mu.Unlock()
+			if m.logger != nil {
+				m.logger.Errorf("撤销令牌持久化失败，已回滚: %v", err)
+			}
+			return false
+		}
+		if m.identity != nil {
+			m.identity.DeleteCaptured(token)
+		}
 	}
 	return ok
 }
@@ -286,10 +293,22 @@ func (m *AuthManager) RevokeAllTokens() {
 	old := m.tokens
 	m.tokens = make(map[string]tokenInfo)
 	m.mu.Unlock()
-	for token := range old {
-		m.identity.DeleteCaptured(token)
+	if err := m.save(); err != nil {
+		m.mu.Lock()
+		for k, v := range old {
+			m.tokens[k] = v
+		}
+		m.mu.Unlock()
+		if m.logger != nil {
+			m.logger.Errorf("清空全部令牌持久化失败，已回滚: %v", err)
+		}
+		return
 	}
-	_ = m.save()
+	if m.identity != nil {
+		for token := range old {
+			m.identity.DeleteCaptured(token)
+		}
+	}
 }
 
 // AuthenticateUser generates a token for an already-verified user from UserStore.
@@ -378,16 +397,33 @@ func (m *AuthManager) BuildUserObjectForUser(user *User) map[string]any {
 // RevokeTokensByUserID removes all tokens belonging to a specific user.
 func (m *AuthManager) RevokeTokensByUserID(userID string) {
 	m.mu.Lock()
+	removed := map[string]tokenInfo{}
 	for token, info := range m.tokens {
 		if info.UserID == userID {
+			removed[token] = info
 			delete(m.tokens, token)
-			if m.identity != nil {
-				m.identity.DeleteCaptured(token)
-			}
 		}
 	}
 	m.mu.Unlock()
-	_ = m.save()
+	if len(removed) == 0 {
+		return
+	}
+	if err := m.save(); err != nil {
+		m.mu.Lock()
+		for token, info := range removed {
+			m.tokens[token] = info
+		}
+		m.mu.Unlock()
+		if m.logger != nil {
+			m.logger.Errorf("撤销用户 %s 令牌持久化失败，已回滚: %v", userID, err)
+		}
+		return
+	}
+	if m.identity != nil {
+		for token := range removed {
+			m.identity.DeleteCaptured(token)
+		}
+	}
 }
 
 func (m *AuthManager) ProxyUserID() string {
