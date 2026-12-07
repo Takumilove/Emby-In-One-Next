@@ -39,10 +39,12 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      GOCACHE: ${{ runner.temp }}/go-build-cache
     steps:
       - uses: actions/checkout@v4
+
+      # job 级 env 不能引用 runner 上下文，需在步骤内写入 GITHUB_ENV 后供缓存与 Go 命令使用
+      - name: Configure Go build cache
+        run: echo "GOCACHE=${{ runner.temp }}/go-build-cache" >> "$GITHUB_ENV"
 
       # 优先校验 Update.md 章节，缺章节时不等测试跑完直接快速失败
       - name: Extract release notes from Update.md
@@ -163,8 +165,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      GOCACHE: ${{ runner.temp }}/go-build-cache-${{ matrix.goarch }}
     strategy:
       fail-fast: true
       matrix:
@@ -206,13 +206,14 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ${{ env.GOCACHE }}
+          path: ${{ runner.temp }}/go-build-cache-${{ matrix.goarch }}
           key: release-go-build-${{ matrix.goarch }}-${{ hashFiles('go.mod', 'third_party/**') }}
           restore-keys: |
             release-go-build-${{ matrix.goarch }}-
 
       - name: Build static binary (${{ matrix.goarch }})
         env:
+          GOCACHE: ${{ runner.temp }}/go-build-cache-${{ matrix.goarch }}
           TAG: ${{ github.ref_name }}
           TARGET_ARCH: ${{ matrix.goarch }}
           TARGET_CC: ${{ matrix.cc }}

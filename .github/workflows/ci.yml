@@ -13,14 +13,15 @@ jobs:
   go:
     name: Go build, vet and test
     runs-on: ubuntu-latest
-    env:
-      GOCACHE: ${{ runner.temp }}/go-build-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
+      # job 级 env 不能引用 runner 上下文，需在步骤内写入 GITHUB_ENV 后供后续步骤使用
+      - name: Configure Go build cache
+        run: echo "GOCACHE=${{ runner.temp }}/go-build-cache" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         with:
           path: ${{ env.GOCACHE }}
