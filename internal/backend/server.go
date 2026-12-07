@@ -22,6 +22,7 @@ type App struct {
 	Upstream        *UpstreamPool
 	UserStore       *UserStore
 	WatchStore      *WatchStore
+	PlaybackHistory *PlaybackHistoryStore
 	HiddenLibraries *HiddenLibraryStore
 	libraryCache    *upstreamLibraryCache
 	PlaybackLimiter *PlaybackLimiter
@@ -58,6 +59,7 @@ func NewApp() (*App, error) {
 
 	var userStore *UserStore
 	var watchStore *WatchStore
+	var playbackHistory *PlaybackHistoryStore
 	var hiddenLibraries *HiddenLibraryStore
 	if db := idStore.DB(); db != nil {
 		us, err := NewUserStore(db, logger)
@@ -71,6 +73,12 @@ func NewApp() (*App, error) {
 			logger.Warnf("WatchStore init failed: %v (per-user watch history disabled)", err)
 		} else {
 			watchStore = wst
+		}
+		phs, err := NewPlaybackHistoryStore(db, logger)
+		if err != nil {
+			logger.Warnf("PlaybackHistoryStore init failed: %v (playback history disabled)", err)
+		} else {
+			playbackHistory = phs
 		}
 		hls, err := NewHiddenLibraryStore(db, logger)
 		if err != nil {
@@ -90,6 +98,7 @@ func NewApp() (*App, error) {
 		Upstream:        upstream,
 		UserStore:       userStore,
 		WatchStore:      watchStore,
+		PlaybackHistory: playbackHistory,
 		HiddenLibraries: hiddenLibraries,
 		libraryCache:    newUpstreamLibraryCache(),
 		PlaybackLimiter: NewPlaybackLimiter(),

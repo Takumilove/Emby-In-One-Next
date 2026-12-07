@@ -10,6 +10,7 @@ createApp({
         {id:'servers', name:'上游节点', icon:'server'},
         {id:'ua', name:'UA 管理', icon:'smartphone'},
         {id:'sessions', name:'在线播放', icon:'play-circle'},
+        {id:'history', name:'观影统计', icon:'bar-chart-2'},
         {id:'users', name:'用户管理', icon:'users'},
         {id:'proxies', name:'网络代理', icon:'shield'},
         {id:'settings', name:'全局设置', icon:'settings'},
@@ -21,6 +22,9 @@ createApp({
       showUAResidentModal: false, uaResidentForm: { id: null, recentId: '', name: '', userAgent: '', client: '', clientVersion: '', deviceName: '', deviceId: '', accept: '', acceptLanguage: '' },
       showUAAssignModal: false, uaAssignTarget: null, uaAssignServerIds: [],
       activeSessions: [],
+      historySummary: { totalPlays: 0, plays7d: 0, plays30d: 0, activeUsers7d: 0, activeServers7d: 0 },
+      historyRecent: [], historyUsers: [], historyServers: [],
+      historyFilterUser: '', historyFilterServer: '',
       settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
@@ -92,6 +96,7 @@ createApp({
       if(this.currentPage === 'servers') this.refreshServers();
       if(this.currentPage === 'ua') this.refreshUA();
       if(this.currentPage === 'sessions') this.refreshSessions();
+      if(this.currentPage === 'history') this.refreshHistory();
       if(this.currentPage === 'users') this.refreshUsers();
       if(this.currentPage === 'proxies') this.refreshProxies();
       if(this.currentPage === 'settings') this.refreshSettings();
@@ -104,6 +109,56 @@ createApp({
         this.activeSessions = [];
       }
       this.$nextTick(() => lucide.createIcons());
+    },
+    async refreshHistory() {
+      try {
+        const params = new URLSearchParams({ limit: '100' });
+        if (this.historyFilterUser) params.set('userId', this.historyFilterUser);
+        if (this.historyFilterServer) params.set('serverId', this.historyFilterServer);
+        const res = await this.api('/admin/api/history?' + params.toString());
+        this.historySummary = res.summary || { totalPlays: 0, plays7d: 0, plays30d: 0, activeUsers7d: 0, activeServers7d: 0 };
+        this.historyRecent = res.recent || [];
+        this.historyUsers = res.users || [];
+        this.historyServers = res.servers || [];
+      } catch(e) {
+        this.historyRecent = [];
+      }
+      this.$nextTick(() => lucide.createIcons());
+    },
+    async clearHistory() {
+      if (!confirm('确认清空全部观影历史记录？该操作不可撤销。')) return;
+      try {
+        await this.api('/admin/api/history', { method: 'DELETE' });
+        await this.refreshHistory();
+      } catch(e) {
+        alert('清空失败：' + (e.message || '未知错误'));
+      }
+    },
+    formatRelativeTime(ms) {
+      if (!ms) return '—';
+      const diff = Math.max(0, Date.now() - ms);
+      const min = Math.floor(diff / 60000);
+      if (min < 1) return '刚刚';
+      if (min < 60) return `${min} 分钟前`;
+      const hour = Math.floor(min / 60);
+      if (hour < 24) return `${hour} 小时前`;
+      const day = Math.floor(hour / 24);
+      if (day < 30) return `${day} 天前`;
+      return new Date(ms).toLocaleDateString();
+    },
+    formatIdleBadge(s) {
+      if (!s || !s.lastPlayedAt) return '暂无播放';
+      if (s.idleDays <= 0) return '今天活跃';
+      return `${s.idleDays} 天未播`;
+    },
+    idleBadgeClass(s) {
+      if (!s || !s.lastPlayedAt) return 'bg-slate-50 text-slate-500 border-slate-200';
+      if (s.idleDays >= 14) return 'bg-amber-50 text-amber-700 border-amber-200';
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    },
+    historyProgressPct(h) {
+      if (!h || !h.runtimeTicks || h.runtimeTicks <= 0) return 0;
+      return Math.min(100, Math.round((h.positionTicks / h.runtimeTicks) * 100));
     },
     async kickSession(s) {
       const name = s.username || '该用户';

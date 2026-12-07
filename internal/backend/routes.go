@@ -52,6 +52,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/api/users/{id}", a.withContext(a.requireAdmin(a.handleAdminUsersDelete)))
 	mux.HandleFunc("GET /admin/api/sessions", a.withContext(a.requireAdmin(a.handleAdminSessionsList)))
 	mux.HandleFunc("DELETE /admin/api/sessions/{id}", a.withContext(a.requireAdmin(a.handleAdminSessionDelete)))
+	mux.HandleFunc("GET /admin/api/history", a.withContext(a.requireAdmin(a.handleAdminHistory)))
+	mux.HandleFunc("DELETE /admin/api/history", a.withContext(a.requireAdmin(a.handleAdminHistoryClear)))
 	mux.HandleFunc("GET /admin/api/upstream/{id}/libraries", a.withContext(a.requireAdmin(a.handleAdminUpstreamLibraries)))
 	mux.HandleFunc("GET /admin/api/home-libraries", a.withContext(a.requireAdmin(a.handleAdminHomeLibrariesGet)))
 	mux.HandleFunc("PUT /admin/api/home-libraries", a.withContext(a.requireAdmin(a.handleAdminHomeLibrariesPut)))

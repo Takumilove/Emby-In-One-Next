@@ -103,6 +103,8 @@
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
         <button v-if="currentPage === 'ua'" @click="openNewResident" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">新建常驻身份</span></button>
         <button v-if="currentPage === 'ua'" @click="refreshUA" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
+        <button v-if="currentPage === 'history'" @click="refreshHistory" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
+        <button v-if="currentPage === 'history'" @click="clearHistory" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2 text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-4 h-4"></i><span class="hidden sm:inline">清空历史</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
         <button v-if="currentPage === 'logs'" @click="refreshLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
@@ -382,6 +384,142 @@
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- History & Stats -->
+    <div v-if="currentPage === 'history'" class="space-y-6">
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
+        <div class="card p-4 md:p-6">
+          <div class="text-xs text-slate-500">近 7 天播放</div>
+          <div class="text-2xl font-bold mt-1">{{ historySummary.plays7d || 0 }}</div>
+        </div>
+        <div class="card p-4 md:p-6">
+          <div class="text-xs text-slate-500">近 30 天播放</div>
+          <div class="text-2xl font-bold mt-1">{{ historySummary.plays30d || 0 }}</div>
+        </div>
+        <div class="card p-4 md:p-6">
+          <div class="text-xs text-slate-500">7 天活跃用户</div>
+          <div class="text-2xl font-bold mt-1">{{ historySummary.activeUsers7d || 0 }}</div>
+        </div>
+        <div class="card p-4 md:p-6">
+          <div class="text-xs text-slate-500">累计记录</div>
+          <div class="text-2xl font-bold mt-1">{{ historySummary.totalPlays || 0 }}</div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Server Activity -->
+        <div class="card p-4 md:p-6 space-y-4">
+          <div>
+            <h3 class="font-bold text-base">上游最近播放（保活参考）</h3>
+            <p class="text-xs text-slate-500">统计各上游最近一次被真实播放的时间与近期播放次数。</p>
+          </div>
+          <div v-if="historyServers.length === 0" class="py-6 text-center text-sm text-slate-400 italic">暂无上游节点</div>
+          <div v-else class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">
+                <tr><th class="px-3 py-2.5">上游</th><th class="px-3 py-2.5">最近播放</th><th class="px-3 py-2.5">7天/30天</th><th class="px-3 py-2.5">最近内容</th></tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <tr v-for="s in historyServers" :key="s.serverId" class="hover:bg-slate-50/50">
+                  <td class="px-3 py-2.5">
+                    <div class="font-medium flex items-center space-x-1.5">
+                      <span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-400'"></span>
+                      <span>{{ s.serverName }}</span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2.5 text-xs">
+                    <div :title="s.lastPlayedAt ? new Date(s.lastPlayedAt).toLocaleString() : ''">{{ s.lastPlayedAt ? formatRelativeTime(s.lastPlayedAt) : '—' }}</div>
+                    <span :class="idleBadgeClass(s)" class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border">{{ formatIdleBadge(s) }}</span>
+                  </td>
+                  <td class="px-3 py-2.5 text-xs font-mono text-slate-600">{{ s.plays7d }} / {{ s.plays30d }}</td>
+                  <td class="px-3 py-2.5 text-xs">
+                    <div class="truncate max-w-[160px] text-slate-700" :title="s.lastItemName">{{ s.lastItemName || '—' }}</div>
+                    <div v-if="s.lastUsername" class="text-[11px] text-slate-400">{{ s.lastUsername }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- User Activity -->
+        <div class="card p-4 md:p-6 space-y-4">
+          <div>
+            <h3 class="font-bold text-base">用户观影活跃度</h3>
+            <p class="text-xs text-slate-500">按最近播放时间排序，展示管理员与各普通用户观看频次。</p>
+          </div>
+          <div v-if="historyUsers.length === 0" class="py-6 text-center text-sm text-slate-400 italic">暂无用户数据</div>
+          <div v-else class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">
+                <tr><th class="px-3 py-2.5">用户</th><th class="px-3 py-2.5">7天 / 30天 / 总计</th><th class="px-3 py-2.5">最近观看</th></tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <tr v-for="u in historyUsers" :key="u.userId" class="hover:bg-slate-50/50">
+                  <td class="px-3 py-2.5">
+                    <span class="font-medium">{{ u.username }}</span>
+                    <span v-if="u.role === 'admin'" class="ml-1.5 px-1.5 py-0.5 bg-blue-50 text-blue-600 rounded text-[10px] font-semibold">管理员</span>
+                  </td>
+                  <td class="px-3 py-2.5 text-xs font-mono text-slate-600">{{ u.plays7d }} / {{ u.plays30d }} / {{ u.totalPlays }}</td>
+                  <td class="px-3 py-2.5 text-xs">
+                    <div class="truncate max-w-[180px] text-slate-700" :title="u.lastItemName">{{ u.lastItemName || '—' }}</div>
+                    <div class="text-[11px] text-slate-400" :title="u.lastPlayedAt ? new Date(u.lastPlayedAt).toLocaleString() : ''">{{ u.lastPlayedAt ? formatRelativeTime(u.lastPlayedAt) : '暂无记录' }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Recent Playback History -->
+      <div class="card p-4 md:p-6 space-y-4">
+        <div class="flex flex-wrap justify-between items-center gap-3">
+          <h3 class="font-bold text-base">最近播放记录</h3>
+          <div class="flex flex-wrap gap-2 text-xs">
+            <select v-model="historyFilterUser" @change="refreshHistory" class="px-3 py-1.5 border rounded-lg outline-none">
+              <option value="">全部用户</option>
+              <option v-for="u in historyUsers" :key="u.userId" :value="u.userId">{{ u.username }}</option>
+            </select>
+            <select v-model="historyFilterServer" @change="refreshHistory" class="px-3 py-1.5 border rounded-lg outline-none">
+              <option value="">全部上游</option>
+              <option v-for="s in historyServers" :key="s.serverId" :value="s.serverId">{{ s.serverName }}</option>
+            </select>
+          </div>
+        </div>
+        <div v-if="historyRecent.length === 0" class="py-10 text-center text-sm text-slate-400 italic">暂无播放历史记录</div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full min-w-[760px] text-left border-collapse text-sm">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">
+              <tr><th class="px-4 py-3">时间</th><th class="px-4 py-3">用户</th><th class="px-4 py-3">影片 / 剧集</th><th class="px-4 py-3">上游</th><th class="px-4 py-3">客户端 / 设备</th><th class="px-4 py-3">进度</th></tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="h in historyRecent" :key="h.id" class="hover:bg-slate-50/50">
+                <td class="px-4 py-3 text-xs text-slate-500" :title="new Date(h.lastActiveAt).toLocaleString()">{{ formatRelativeTime(h.lastActiveAt) }}</td>
+                <td class="px-4 py-3 font-medium">{{ h.username || '未知' }}</td>
+                <td class="px-4 py-3">
+                  <div class="font-medium text-slate-800 truncate max-w-xs" :title="h.itemName || h.virtualItemId">{{ h.seriesName && h.seriesName !== h.itemName ? h.seriesName + ' · ' + (h.itemName || h.virtualItemId) : (h.itemName || h.virtualItemId) }}</div>
+                  <div v-if="h.itemType" class="text-xs text-slate-400">{{ h.itemType }}</div>
+                </td>
+                <td class="px-4 py-3 text-xs"><span class="px-2 py-0.5 bg-slate-100 rounded text-slate-700">{{ h.serverName || h.serverId }}</span></td>
+                <td class="px-4 py-3 text-xs text-slate-600">
+                  <div>{{ h.deviceName || h.client || '—' }}</div>
+                  <div v-if="h.ip" class="text-[11px] font-mono text-slate-400">{{ h.ip }}</div>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-600">
+                  <div v-if="h.runtimeTicks > 0">
+                    <div class="flex justify-between mb-1"><span>{{ formatTicks(h.positionTicks) }} / {{ formatTicks(h.runtimeTicks) }}</span><span>{{ historyProgressPct(h) }}%</span></div>
+                    <div class="w-24 bg-slate-200 rounded-full h-1.5 overflow-hidden"><div class="bg-blue-600 h-1.5 rounded-full" :style="{ width: historyProgressPct(h) + '%' }"></div></div>
+                  </div>
+                  <span v-else-if="h.positionTicks > 0">{{ formatTicks(h.positionTicks) }}</span>
+                  <span v-else class="text-slate-400">已起播</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 

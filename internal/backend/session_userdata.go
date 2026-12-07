@@ -155,6 +155,73 @@ func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, b
 	}
 }
 
+// recordPlaybackHistory 将真实播放/进度/停止事件写入 playback_history（管理员与普通用户均记录）。
+func (a *App) recordPlaybackHistory(r *http.Request, reqCtx *RequestContext, virtualItemID, serverID, sessionKey, clientName, deviceName, itemName, itemType string, body map[string]any) {
+	if a.PlaybackHistory == nil || virtualItemID == "" || serverID == "" || reqCtx == nil || reqCtx.ProxyUser == nil {
+		return
+	}
+	serverName := serverID
+	if a.ConfigStore != nil {
+		for _, u := range a.ConfigStore.Snapshot().Upstream {
+			if u.ID == serverID {
+				serverName = u.Name
+				break
+			}
+		}
+	}
+	seriesName := ""
+	if itemObj, ok := body["Item"].(map[string]any); ok {
+		if itemName == "" {
+			itemName, _ = itemObj["Name"].(string)
+		}
+		if itemType == "" {
+			itemType, _ = itemObj["Type"].(string)
+		}
+		seriesName, _ = itemObj["SeriesName"].(string)
+	}
+	if seriesName == "" && a.WatchStore != nil && reqCtx.ProxyUser.Role != "admin" {
+		if p := a.WatchStore.GetProgress(reqCtx.ProxyUser.UserID, virtualItemID); p != nil {
+			if seriesName == "" {
+				seriesName = p.SeriesName
+			}
+			if itemName == "" {
+				itemName = p.Name
+			}
+			if itemType == "" {
+				itemType = p.ItemType
+			}
+		}
+	}
+
+	positionTicks, _ := numericInt64(body["PositionTicks"])
+	runtimeTicks, _ := numericInt64(body["RunTimeTicks"])
+	playMethod, _ := body["PlayMethod"].(string)
+	ip := ""
+	if a.ConfigStore != nil {
+		ip = clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
+	}
+	if err := a.PlaybackHistory.RecordPlayback(&PlaybackHistoryEntry{
+		SessionKey:    sessionKey,
+		UserID:        reqCtx.ProxyUser.UserID,
+		Username:      reqCtx.ProxyUser.Username,
+		UserRole:      reqCtx.ProxyUser.Role,
+		ServerID:      serverID,
+		ServerName:    serverName,
+		VirtualItemID: virtualItemID,
+		ItemName:      itemName,
+		SeriesName:    seriesName,
+		ItemType:      itemType,
+		Client:        clientName,
+		DeviceName:    deviceName,
+		IP:            ip,
+		PlayMethod:    playMethod,
+		PositionTicks: positionTicks,
+		RuntimeTicks:  runtimeTicks,
+	}); err != nil && a.Logger != nil {
+		a.Logger.Warnf("记录播放历史失败: %s", redactURLInError(err))
+	}
+}
+
 // enrichWatchProgressMetadata fetches item details from upstream and populates
 // metadata fields on the WatchProgress (type, series info, name, etc.).
 func (a *App) enrichWatchProgressMetadata(r *http.Request, reqCtx *RequestContext, p *WatchProgress, originalItemID string, serverID string) {
@@ -435,6 +502,11 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 		if userID != "" && !isAdmin {
 			a.PlaybackLimiter.Heartbeat(userID, serverID)
 		}
+		a.recordPlaybackHistory(r, reqCtx, virtualItemID, serverID, sessionKey, clientName, deviceName, itemName, itemType, body)
+	} else {
+		originalItemID, _ := body["ItemId"].(string)
+		itemName, itemType := a.resolveItemTitle(r, reqCtx, virtualItemID, originalItemID, serverID, body)
+		a.recordPlaybackHistory(r, reqCtx, virtualItemID, serverID, sessionKey, clientName, deviceName, itemName, itemType, body)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -462,7 +534,7 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, _, _, deviceID := extractClientDeviceInfo(r)
+	clientName, _, deviceName, deviceID := extractClientDeviceInfo(r)
 	if dev, ok := body["DeviceId"].(string); ok && dev != "" {
 		deviceID = dev
 	}
@@ -489,6 +561,7 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	a.recordSessionToWatchStore(r, virtualItemID, body, serverID, false)
+	a.recordPlaybackHistory(r, reqCtx, virtualItemID, serverID, sessionKey, clientName, deviceName, "", "", body)
 	if a.PlaybackLimiter != nil {
 		positionTicks, _ := numericInt64(body["PositionTicks"])
 		runtimeTicks, _ := numericInt64(body["RunTimeTicks"])
@@ -524,7 +597,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	_, _, _, deviceID := extractClientDeviceInfo(r)
+	clientName, _, deviceName, deviceID := extractClientDeviceInfo(r)
 	if dev, ok := body["DeviceId"].(string); ok && dev != "" {
 		deviceID = dev
 	}
@@ -542,6 +615,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Stopped", nil, body); err != nil {
 		if status, ok := preparationErrorStatus(err); ok {
 			a.recordSessionToWatchStore(r, virtualItemID, body, serverID, true)
+			a.recordPlaybackHistory(r, reqCtx, virtualItemID, serverID, sessionKey, clientName, deviceName, "", "", body)
 			if a.PlaybackLimiter != nil {
 				a.PlaybackLimiter.StopSession(sessionKey)
 				if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
@@ -553,6 +627,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		}
 	}
 	a.recordSessionToWatchStore(r, virtualItemID, body, serverID, true)
+	a.recordPlaybackHistory(r, reqCtx, virtualItemID, serverID, sessionKey, clientName, deviceName, "", "", body)
 	if a.PlaybackLimiter != nil {
 		a.PlaybackLimiter.StopSession(sessionKey)
 		if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
