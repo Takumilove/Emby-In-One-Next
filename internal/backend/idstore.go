@@ -40,6 +40,14 @@ type activeStreamEntry struct {
 // activeStreamTTL bounds how long a recorded playback server stays valid.
 const activeStreamTTL = 4 * time.Hour
 
+// maxImageTagRoutes 限制图片 tag 内存路由表的容量，避免长期运行后无限增长。
+const maxImageTagRoutes = 50000
+
+type imageTagKey struct {
+	virtualID string
+	tag       string
+}
+
 type IDStore struct {
 	mu         sync.RWMutex
 	db         *sqliteDB
@@ -50,6 +58,8 @@ type IDStore struct {
 	originalToVirtual   map[string]string
 	originalIDToVirtual map[string][]string          // originalID → virtual IDs known for it
 	activeStreamServer  map[string]activeStreamEntry // virtualItemID → last-chosen server
+	imageTagRoutes      map[imageTagKey]string       // (虚拟ID, 图片tag) → 来源上游 serverID
+	imageTagOrder       []imageTagKey                // 记录写入顺序用于有界淘汰
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
@@ -66,6 +76,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		originalToVirtual:   map[string]string{},
 		originalIDToVirtual: map[string][]string{},
 		activeStreamServer:  map[string]activeStreamEntry{},
+		imageTagRoutes:      map[imageTagKey]string{},
 	}
 
 	dbPath := filepath.Join(dataDir, "mappings.db")
@@ -386,6 +397,18 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 		entry.OtherInstances = kept
 	}
 	s.rebuildIndexesLocked()
+	// 同步清理已移除上游关联的图片 tag 路由记录
+	if len(s.imageTagRoutes) > 0 {
+		keptOrder := make([]imageTagKey, 0, len(s.imageTagOrder))
+		for _, key := range s.imageTagOrder {
+			if owner, ok := s.imageTagRoutes[key]; !ok || owner == serverID {
+				delete(s.imageTagRoutes, key)
+				continue
+			}
+			keptOrder = append(keptOrder, key)
+		}
+		s.imageTagOrder = keptOrder
+	}
 	return nil
 }
 
@@ -435,4 +458,50 @@ func (s *IDStore) GetActiveStream(virtualItemID string) (string, bool) {
 		return "", false
 	}
 	return entry.ServerID, true
+}
+
+// RecordImageTag 记录某个虚拟 ID 下的图片 tag 来自哪个上游服务器，用于多服合并后各找各拉图。
+func (s *IDStore) RecordImageTag(virtualID, tag, serverID string) {
+	if virtualID == "" || tag == "" || serverID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.imageTagRoutes == nil {
+		s.imageTagRoutes = map[imageTagKey]string{}
+	}
+	key := imageTagKey{virtualID: virtualID, tag: tag}
+	if _, exists := s.imageTagRoutes[key]; exists {
+		s.imageTagRoutes[key] = serverID
+		return
+	}
+	if len(s.imageTagRoutes) >= maxImageTagRoutes && len(s.imageTagOrder) > 0 {
+		evict := maxImageTagRoutes / 10
+		if evict <= 0 {
+			evict = 1
+		}
+		if evict > len(s.imageTagOrder) {
+			evict = len(s.imageTagOrder)
+		}
+		for _, oldKey := range s.imageTagOrder[:evict] {
+			delete(s.imageTagRoutes, oldKey)
+		}
+		// 分配新切片拷贝剩余元素，避免淘汰后旧底层数组长期滞留内存
+		remaining := make([]imageTagKey, len(s.imageTagOrder)-evict, maxImageTagRoutes)
+		copy(remaining, s.imageTagOrder[evict:])
+		s.imageTagOrder = remaining
+	}
+	s.imageTagRoutes[key] = serverID
+	s.imageTagOrder = append(s.imageTagOrder, key)
+}
+
+// LookupImageTagServer 根据虚拟 ID 与图片 tag 查询对应的来源上游服务器 ID。
+func (s *IDStore) LookupImageTagServer(virtualID, tag string) (string, bool) {
+	if virtualID == "" || tag == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	serverID, ok := s.imageTagRoutes[imageTagKey{virtualID: virtualID, tag: tag}]
+	return serverID, ok
 }

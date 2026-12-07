@@ -296,9 +296,175 @@ func TestImageProxyFollowsRedirectUnderDirectRedirect(t *testing.T) {
 	})
 }
 
-func TestImageProxyFallsBackToAdditionalInstanceOn404(t *testing.T) {
-	var secondaryHits atomic.Int32
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestImageProxyRoutesByRecordedTagAcrossMergedInstances(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/Items/Latest":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "item-a", "Name": "无可替代", "ImageTags": map[string]any{"Primary": "tag-a"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-a/Images/Primary":
+			hitsA.Add(1)
+			if r.URL.Query().Get("tag") != "tag-a" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("poster-from-a"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-b", "User": map[string]any{"Id": "user-b"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Users/user-b/Items/Latest":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "item-b", "Name": "无可替代", "ImageTags": map[string]any{"Primary": "tag-b"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-b/Images/Primary":
+			hitsB.Add(1)
+			if r.URL.Query().Get("tag") != "tag-b" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("poster-from-b"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvB.Close()
+
+	withTempAppConfig(t, dualUpstreamConfig(srvA.URL, srvB.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		serverA := app.Upstream.Clients()[0].ID
+		serverB := app.Upstream.Clients()[1].ID
+		virtualID := app.IDStore.GetOrCreateVirtualID("item-a", serverA)
+		app.IDStore.AssociateAdditionalInstance(virtualID, "item-b", serverB)
+
+		// 触发一次跨服 Latest 查询，让响应重写自动记住 tag-a -> A 与 tag-b -> B
+		latestRR := doJSONRequest(t, handler, http.MethodGet, "/Users/"+app.Auth.ProxyUserID()+"/Items/Latest", nil, token)
+		if latestRR.Code != http.StatusOK {
+			t.Fatalf("latest status = %d, body=%s", latestRR.Code, latestRR.Body.String())
+		}
+
+		// 带 tag-b 请求同一个虚拟 ID 时，应精准路由到 B，不打扰主实例 A
+		reqB := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualID+"/Images/Primary?tag=tag-b&api_key="+token, nil)
+		rrB := httptest.NewRecorder()
+		handler.ServeHTTP(rrB, reqB)
+		if rrB.Code != http.StatusOK || rrB.Body.String() != "poster-from-b" {
+			t.Fatalf("image tag-b: status=%d body=%q", rrB.Code, rrB.Body.String())
+		}
+		if hitsA.Load() != 0 || hitsB.Load() != 1 {
+			t.Fatalf("after tag-b: hitsA=%d hitsB=%d, want 0/1", hitsA.Load(), hitsB.Load())
+		}
+
+		// 带 tag-a 请求时，应精准路由到 A，不请求 B
+		reqA := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualID+"/Images/Primary?tag=tag-a&api_key="+token, nil)
+		rrA := httptest.NewRecorder()
+		handler.ServeHTTP(rrA, reqA)
+		if rrA.Code != http.StatusOK || rrA.Body.String() != "poster-from-a" {
+			t.Fatalf("image tag-a: status=%d body=%q", rrA.Code, rrA.Body.String())
+		}
+		if hitsA.Load() != 1 || hitsB.Load() != 1 {
+			t.Fatalf("after tag-a: hitsA=%d hitsB=%d, want 1/1", hitsA.Load(), hitsB.Load())
+		}
+	})
+}
+
+func TestImageProxyFallbackToOtherInstance(t *testing.T) {
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-a/Images/Primary":
+			// 主实例缺封面
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-b", "User": map[string]any{"Id": "user-b"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-b/Images/Primary":
+			if r.URL.Query().Get("tag") != "valid-tag" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("fallback-b-valid-tag"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvB.Close()
+
+	withTempAppConfig(t, dualUpstreamConfig(srvA.URL, srvB.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		virtualID := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
+		app.IDStore.AssociateAdditionalInstance(virtualID, "item-b", app.Upstream.Clients()[1].ID)
+
+		// 未命中 tag 内存表时，主实例 A 返回 404，顺次从备用实例 B 成功拿到封面
+		req := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualID+"/Images/Primary?tag=valid-tag&api_key="+token, nil)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || rr.Body.String() != "fallback-b-valid-tag" {
+			t.Fatalf("fallback with tag: status=%d body=%q", rr.Code, rr.Body.String())
+		}
+	})
+}
+
+func TestImageProxyDoesNotCacheErrorResponses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-ok/Images/Primary":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("ok-img"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(srv.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		okID := app.IDStore.GetOrCreateVirtualID("item-ok", app.Upstream.Clients()[0].ID)
+		missingID := app.IDStore.GetOrCreateVirtualID("item-missing", app.Upstream.Clients()[0].ID)
+
+		rrMissing := doJSONRequest(t, handler, http.MethodGet, "/Items/"+missingID+"/Images/Primary", nil, token)
+		if rrMissing.Code != http.StatusNotFound {
+			t.Fatalf("missing image status = %d, want 404", rrMissing.Code)
+		}
+		if got := rrMissing.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("404 Cache-Control = %q, want no-store", got)
+		}
+
+		rrOK := doJSONRequest(t, handler, http.MethodGet, "/Items/"+okID+"/Images/Primary", nil, token)
+		if rrOK.Code != http.StatusOK {
+			t.Fatalf("ok image status = %d, want 200", rrOK.Code)
+		}
+		if got := rrOK.Header().Get("Cache-Control"); !strings.Contains(got, "max-age=86400") {
+			t.Fatalf("200 Cache-Control = %q, want max-age=86400", got)
+		}
+	})
+}
+
+func TestImageProxyFallbackRespectsAllowedServers(t *testing.T) {
+	var hitsB atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
@@ -308,69 +474,73 @@ func TestImageProxyFallsBackToAdditionalInstanceOn404(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer primary.Close()
+	defer srvA.Close()
 
-	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-b", "User": map[string]any{"Id": "user-b"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/Items/item-b/Images/Primary":
-			secondaryHits.Add(1)
-			// 模拟只校验 tag 是否匹配的严谨上游：带不匹配的 tag 返回 404，不带或匹配则返回 200
-			tag := r.URL.Query().Get("tag")
-			if tag != "" && tag != "cherry-tag" {
-				http.NotFound(w, r)
-				return
-			}
+			hitsB.Add(1)
 			w.Header().Set("Content-Type", "image/jpeg")
-			_, _ = w.Write([]byte("cherry-poster-" + tag))
+			_, _ = w.Write([]byte("secret-b-img"))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer secondary.Close()
+	defer srvB.Close()
 
-	config := fmt.Sprintf("server:\n  port: 8096\n  name: \"Test Server\"\n  id: \"server-1\"\n\nadmin:\n  username: \"admin\"\n  password: \"secret\"\n\nplayback:\n  mode: \"proxy\"\n\ntimeouts:\n  api: 30000\n  global: 15000\n  login: 10000\n  healthCheck: 10000\n  healthInterval: 60000\n\nproxies: []\nupstream:\n  - name: \"UHD\"\n    url: %q\n    username: \"u1\"\n    password: \"p1\"\n  - name: \"Cherry\"\n    url: %q\n    username: \"u2\"\n    password: \"p2\"\n", primary.URL, secondary.URL)
+	withTempAppConfig(t, dualUpstreamConfig(srvA.URL, srvB.URL), func(app *App, handler http.Handler) {
+		adminToken := loginTokenAs(t, handler, "admin", "secret")
+		serverA := app.Upstream.Clients()[0].ID
+		serverB := app.Upstream.Clients()[1].ID
 
-	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
-		adminToken := loginToken(t, handler, "secret")
-		virtualItem := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
-		app.IDStore.AssociateAdditionalInstance(virtualItem, "item-b", app.Upstream.Clients()[1].ID)
-
-		// 1. 客户端携带 Cherry 的 tag：主服 404 后自动回退到 Cherry 并命中 200
-		req := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualItem+"/Images/Primary?tag=cherry-tag&api_key="+adminToken, nil)
-		rr := httptest.NewRecorder()
-		handler.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK || rr.Body.String() != "cherry-poster-cherry-tag" {
-			t.Fatalf("fallback with matching tag failed: status=%d body=%q", rr.Code, rr.Body.String())
+		rr := doAuthJSON(t, handler, http.MethodPost, "/admin/api/users",
+			map[string]any{"username": "bob", "password": "bob12345", "allowedServers": []string{serverA}}, adminToken)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("create user: status=%d body=%s", rr.Code, rr.Body.String())
 		}
+		userToken := loginTokenAs(t, handler, "bob", "bob12345")
 
-		// 2. 客户端携带另一台服的 tag：备用服首次 404 后去掉 tag 重试并成功出图
-		req2 := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualItem+"/Images/Primary?tag=uhd-tag&api_key="+adminToken, nil)
-		rr2 := httptest.NewRecorder()
-		handler.ServeHTTP(rr2, req2)
-		if rr2.Code != http.StatusOK || rr2.Body.String() != "cherry-poster-" {
-			t.Fatalf("fallback without tag failed: status=%d body=%q", rr2.Code, rr2.Body.String())
-		}
+		virtualID := app.IDStore.GetOrCreateVirtualID("item-a", serverA)
+		app.IDStore.AssociateAdditionalInstance(virtualID, "item-b", serverB)
+		app.IDStore.RecordImageTag(virtualID, "tag-b", serverB)
 
-		// 3. 无权访问备用服的受限用户：不得回退到未授权上游
-		createResp := doAuthJSON(t, handler, http.MethodPost, "/admin/api/users",
-			map[string]any{"username": "limited", "password": "limited123", "allowedServers": []string{app.Upstream.Clients()[0].ID}}, adminToken)
-		if createResp.Code != http.StatusCreated {
-			t.Fatalf("create user status=%d body=%s", createResp.Code, createResp.Body.String())
+		// 即便请求携带了 B 下发的 tag-b，受限用户 bob 也绝对不能访问无权服务器 B
+		rrImg := doAuthJSON(t, handler, http.MethodGet, "/Items/"+virtualID+"/Images/Primary?tag=tag-b", nil, userToken)
+		if rrImg.Code != http.StatusNotFound {
+			t.Fatalf("restricted user image status = %d, want 404 from A only", rrImg.Code)
 		}
-		limitedToken := loginTokenAs(t, handler, "limited", "limited123")
-		hitsBefore := secondaryHits.Load()
-		req3 := httptest.NewRequest(http.MethodGet, "/emby/Items/"+virtualItem+"/Images/Primary?tag=cherry-tag&api_key="+limitedToken, nil)
-		rr3 := httptest.NewRecorder()
-		handler.ServeHTTP(rr3, req3)
-		if rr3.Code != http.StatusNotFound {
-			t.Fatalf("restricted user fallback status=%d, want 404", rr3.Code)
-		}
-		if secondaryHits.Load() != hitsBefore {
-			t.Fatalf("restricted user triggered unauthorized secondary image hit")
+		if hitsB.Load() != 0 {
+			t.Fatalf("forbidden server B received %d request(s), want 0", hitsB.Load())
 		}
 	})
+}
+
+func TestIDStoreImageTagRoutesEvictionAndServerRemoval(t *testing.T) {
+	store, err := NewIDStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewIDStore: %v", err)
+	}
+	store.RecordImageTag("v1", "t1", "srv-a")
+	store.RecordImageTag("v1", "t2", "srv-b")
+
+	if got, ok := store.LookupImageTagServer("v1", "t1"); !ok || got != "srv-a" {
+		t.Fatalf("Lookup(v1, t1) = (%q, %v), want (srv-a, true)", got, ok)
+	}
+	if got, ok := store.LookupImageTagServer("v1", "t2"); !ok || got != "srv-b" {
+		t.Fatalf("Lookup(v1, t2) = (%q, %v), want (srv-b, true)", got, ok)
+	}
+
+	if err := store.RemoveByServerID("srv-a"); err != nil {
+		t.Fatalf("RemoveByServerID: %v", err)
+	}
+	if _, ok := store.LookupImageTagServer("v1", "t1"); ok {
+		t.Fatalf("expected (v1, t1) removed when srv-a was deleted")
+	}
+	if got, ok := store.LookupImageTagServer("v1", "t2"); !ok || got != "srv-b" {
+		t.Fatalf("Lookup(v1, t2) after removing srv-a = (%q, %v), want (srv-b, true)", got, ok)
+	}
 }
 
 func TestAggregateUpstreamsPreservesTaskOrder(t *testing.T) {

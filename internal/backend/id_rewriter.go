@@ -95,9 +95,69 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 
 			typed[key] = rewriteResponseIDs(raw, serverID, idStore, proxyServerID, proxyUserID)
 		}
+		recordItemImageTags(typed, "", serverID, idStore)
 		return typed
 	default:
 		return value
+	}
+}
+
+// recordItemImageTags 将响应条目中的图片 tag 与其所属虚拟 ID、来源服务器记录到内存路由表。
+func recordItemImageTags(item map[string]any, fallbackVirtualID string, serverID string, idStore *IDStore) {
+	if item == nil || idStore == nil || serverID == "" {
+		return
+	}
+	selfID, _ := item["Id"].(string)
+	if selfID == "" {
+		selfID = fallbackVirtualID
+	}
+	if selfID == "" {
+		selfID, _ = item["ItemId"].(string)
+	}
+	if selfID != "" {
+		if imageTags, ok := item["ImageTags"].(map[string]any); ok {
+			for _, rawTag := range imageTags {
+				if tag, ok := rawTag.(string); ok && tag != "" {
+					idStore.RecordImageTag(selfID, tag, serverID)
+				}
+			}
+		}
+		for _, sliceKey := range []string{"BackdropImageTags", "ScreenshotImageTags"} {
+			if tags, ok := item[sliceKey].([]any); ok {
+				for _, rawTag := range tags {
+					if tag, ok := rawTag.(string); ok && tag != "" {
+						idStore.RecordImageTag(selfID, tag, serverID)
+					}
+				}
+			}
+		}
+		if primaryTag, ok := item["PrimaryImageTag"].(string); ok && primaryTag != "" {
+			idStore.RecordImageTag(selfID, primaryTag, serverID)
+		}
+	}
+
+	// 单集或子条目常携带父级/剧集/专辑的虚拟 ID 与对应图片 tag，一并建表
+	for _, pair := range [][2]string{
+		{"SeriesId", "SeriesPrimaryImageTag"},
+		{"ParentLogoItemId", "ParentLogoImageTag"},
+		{"ParentThumbItemId", "ParentThumbImageTag"},
+		{"AlbumId", "AlbumPrimaryImageTag"},
+		{"ChannelId", "ChannelPrimaryImageTag"},
+	} {
+		targetID, _ := item[pair[0]].(string)
+		tag, _ := item[pair[1]].(string)
+		if targetID != "" && tag != "" {
+			idStore.RecordImageTag(targetID, tag, serverID)
+		}
+	}
+	if parentBackdropID, ok := item["ParentBackdropItemId"].(string); ok && parentBackdropID != "" {
+		if tags, ok := item["ParentBackdropImageTags"].([]any); ok {
+			for _, rawTag := range tags {
+				if tag, ok := rawTag.(string); ok && tag != "" {
+					idStore.RecordImageTag(parentBackdropID, tag, serverID)
+				}
+			}
+		}
 	}
 }
 

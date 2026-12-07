@@ -669,6 +669,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 					delete(item, "Id")
 					rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
 					item["Id"] = entry.virtualID
+					recordItemImageTags(item, entry.virtualID, result.ServerID, a.IDStore)
 					merged[entry.mergedIndex] = item
 					entry.serverID = result.ServerID
 					// The replacement's facts may be richer (e.g. it carries the
@@ -698,6 +699,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			delete(item, "Id")
 			rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
 			item["Id"] = virtualID
+			recordItemImageTags(item, virtualID, result.ServerID, a.IDStore)
 			merged = append(merged, item)
 		}
 	}

@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
-	"strings"
 )
 
 type indexedItem struct {
@@ -200,6 +199,7 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		delete(item, "Id")
 		rewriteResponseIDs(item, merged[idx].ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		item["Id"] = preservedID
+		recordItemImageTags(item, preservedID, merged[idx].ServerID, a.IDStore)
 		items = append(items, item)
 	}
 	for _, entry := range unknown {
@@ -208,6 +208,7 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		delete(entry.Item, "Id")
 		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		entry.Item["Id"] = preservedID
+		recordItemImageTags(entry.Item, preservedID, entry.ServerID, a.IDStore)
 		items = append(items, entry.Item)
 	}
 	// Seasons and episodes carry per-user UserData: for a regular user the local
@@ -310,6 +311,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		delete(entry.Item, "Id")
 		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		entry.Item["Id"] = preservedID
+		recordItemImageTags(entry.Item, preservedID, entry.ServerID, a.IDStore)
 		items = append(items, entry.Item)
 	}
 	for _, entry := range unkeyed {
@@ -318,6 +320,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		delete(entry.Item, "Id")
 		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		entry.Item["Id"] = preservedID
+		recordItemImageTags(entry.Item, preservedID, entry.ServerID, a.IDStore)
 		items = append(items, entry.Item)
 	}
 	// Seasons and episodes carry per-user UserData: for a regular user the local
@@ -364,82 +367,63 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
-	resolved := a.resolveRouteID(r.PathValue("itemId"))
+// collectImageInstances 收集虚拟 ID 对应的在线上游实例，并按当前已鉴权用户的服务器权限过滤。
+// 匿名图片请求（客户端嵌套 img URL 常不带 token）保持原有免过滤策略。
+func (a *App) collectImageInstances(reqCtx *RequestContext, resolved *routeResolution) ([]seriesInstance, bool) {
 	if resolved == nil {
-		w.WriteHeader(http.StatusNotFound)
-		return
+		return nil, false
 	}
-	reqCtx := requestContextFrom(r.Context())
-	// 封面地址经常不带 token 直接嵌在客户端里，只在已登录时校验服务器权限
-	if reqCtx != nil && reqCtx.ProxyUser != nil && !a.isServerAllowed(reqCtx, resolved.ServerID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
-		return
+	instances := make([]seriesInstance, 0, 1+len(resolved.OtherInstances))
+	if resolved.Client != nil && resolved.Client.IsOnline() {
+		instances = append(instances, seriesInstance{
+			OriginalID: resolved.OriginalID,
+			ServerID:   resolved.ServerID,
+			Client:     resolved.Client,
+		})
 	}
-	imageType := r.PathValue("imageType")
-	imageIndex := r.PathValue("imageIndex")
-	imageQuery := cloneValues(r.URL.Query())
-	imageQuery.Del("api_key")
-	imageQuery.Del("ApiKey")
-
-	instances := a.collectAllowedInstances(reqCtx, resolved)
-	var lastResp *http.Response
-	for idx, inst := range instances {
-		imagePath := "/Items/" + inst.OriginalID + "/Images/" + imageType
-		if imageIndex != "" {
-			imagePath += "/" + imageIndex
+	for _, other := range resolved.OtherInstances {
+		client := a.Upstream.ClientByID(other.ServerID)
+		if client == nil || !client.IsOnline() {
+			continue
 		}
-		queries := []url.Values{imageQuery}
-		// 跨服共享 ID 时客户端带的 tag 可能是别家服的，备用服 404 时去掉 tag 再试一次
-		if idx > 0 && hasTagQueryParam(imageQuery) {
-			queries = append(queries, cloneValuesWithoutTag(imageQuery))
-		}
-		for qIdx, query := range queries {
-			resp, err := a.fetchInstanceImage(r.Context(), reqCtx, inst, imagePath, query)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					if lastResp != nil {
-						lastResp.Body.Close()
-					}
-					return
-				}
+		duplicate := false
+		for _, existing := range instances {
+			if existing.ServerID == other.ServerID && existing.OriginalID == other.OriginalID {
+				duplicate = true
 				break
 			}
-			if resp.StatusCode < http.StatusBadRequest {
-				if lastResp != nil {
-					lastResp.Body.Close()
-				}
-				defer resp.Body.Close()
-				writeImageResponse(w, resp)
-				return
-			}
-			if qIdx+1 < len(queries) && resp.StatusCode == http.StatusNotFound {
-				resp.Body.Close()
-				continue
-			}
-			if lastResp != nil {
-				lastResp.Body.Close()
-			}
-			lastResp = resp
-			break
+		}
+		if !duplicate {
+			instances = append(instances, seriesInstance{
+				OriginalID: other.OriginalID,
+				ServerID:   other.ServerID,
+				Client:     client,
+			})
 		}
 	}
-
-	if lastResp != nil {
-		defer lastResp.Body.Close()
-		writeImageResponse(w, lastResp)
-		return
+	if reqCtx != nil && reqCtx.ProxyUser != nil && len(instances) > 0 {
+		allowed := make([]seriesInstance, 0, len(instances))
+		for _, inst := range instances {
+			if a.isServerAllowed(reqCtx, inst.ServerID) {
+				allowed = append(allowed, inst)
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, true
+		}
+		instances = allowed
 	}
-	w.WriteHeader(http.StatusBadGateway)
+	return instances, false
 }
 
-func (a *App) fetchInstanceImage(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, imagePath string, imageQuery url.Values) (*http.Response, error) {
-	resp, err := inst.Client.Stream(ctx, reqCtx, a.Identity, imagePath, imageQuery)
+// fetchUpstreamImage 向指定上游请求图片，并在开启 directRedirect 时由代理代为跟随图床 302 跳转。
+func (a *App) fetchUpstreamImage(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, imagePath string, imageQuery url.Values) (*http.Response, error) {
+	resp, err := client.Stream(ctx, reqCtx, a.Identity, imagePath, imageQuery)
 	if err != nil {
 		return nil, err
 	}
-	// 图片借用了 stream 通道，开启 302 直通时会在重定向处停下；
-	// 但网盘服封面常 302 到图床 CDN，不能把无 Location 的 302 丢给客户端，这里跟完跳转直接中继。
+	// 图片复用 Stream 路径，开启 directRedirect 时 Stream 会在 3xx 处停下交由播放接口处理；
+	// 图片接口必须代为跟随重定向，否则无 Location 的 302 会导致客户端海报直接裂图。
 	for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 		location := resp.Header.Get("Location")
 		if location == "" {
@@ -453,7 +437,7 @@ func (a *App) fetchInstanceImage(ctx context.Context, reqCtx *RequestContext, in
 		if rerr != nil || abs == nil {
 			break
 		}
-		followed, ferr := inst.Client.fetchRedirectTarget(ctx, abs.String(), nil)
+		followed, ferr := client.fetchRedirectTarget(ctx, abs.String(), nil)
 		if ferr != nil {
 			resp.Body.Close()
 			return nil, ferr
@@ -464,36 +448,109 @@ func (a *App) fetchInstanceImage(ctx context.Context, reqCtx *RequestContext, in
 	return resp, nil
 }
 
-func writeImageResponse(w http.ResponseWriter, resp *http.Response) {
-	if resp.StatusCode < http.StatusBadRequest {
+func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
+	itemID := r.PathValue("itemId")
+	resolved := a.resolveRouteID(itemID)
+	if resolved == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	reqCtx := requestContextFrom(r.Context())
+	instances, forbidden := a.collectImageInstances(reqCtx, resolved)
+	if forbidden {
+		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
+		return
+	}
+	if len(instances) == 0 {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	imageQuery := cloneValues(r.URL.Query())
+	imageQuery.Del("api_key")
+	imageQuery.Del("ApiKey")
+	reqTag := firstQueryValue(imageQuery, "tag", "Tag")
+
+	// 优先命中内存路由表，将携带特定图片 tag 的请求直接送到下发该 tag 的上游（各找各）
+	if reqTag != "" && a.IDStore != nil {
+		if preferredServerID, ok := a.IDStore.LookupImageTagServer(itemID, reqTag); ok {
+			for idx, inst := range instances {
+				if inst.ServerID == preferredServerID {
+					if idx > 0 {
+						reordered := make([]seriesInstance, 0, len(instances))
+						reordered = append(reordered, inst)
+						reordered = append(reordered, instances[:idx]...)
+						reordered = append(reordered, instances[idx+1:]...)
+						instances = reordered
+					}
+					break
+				}
+			}
+		}
+	}
+
+	imageType := r.PathValue("imageType")
+	imageIndex := r.PathValue("imageIndex")
+	imagePathFor := func(originalID string) string {
+		p := "/Items/" + originalID + "/Images/" + imageType
+		if imageIndex != "" {
+			p += "/" + imageIndex
+		}
+		return p
+	}
+
+	var finalResp *http.Response
+	var lastResp *http.Response
+
+	// 按排序后的实例依次尝试拉取（命中 tag 路由时来源服在首位，其余为备用实例）
+	for _, inst := range instances {
+		resp, err := a.fetchUpstreamImage(r.Context(), reqCtx, inst.Client, imagePathFor(inst.OriginalID), imageQuery)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if lastResp != nil {
+					lastResp.Body.Close()
+				}
+				return
+			}
+			continue
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if lastResp != nil {
+				lastResp.Body.Close()
+				lastResp = nil
+			}
+			finalResp = resp
+			break
+		}
+		if lastResp != nil {
+			lastResp.Body.Close()
+		}
+		lastResp = resp
+	}
+
+	if finalResp == nil {
+		finalResp = lastResp
+	}
+	if finalResp == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer finalResp.Body.Close()
+
+	// 仅对成功图片响应允许长时间缓存，避免 404/5xx 错误被客户端缓存 24 小时
+	if finalResp.StatusCode >= 200 && finalResp.StatusCode < 300 {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	for _, header := range []string{"Content-Type", "Content-Length", "ETag", "Last-Modified", "Content-Range"} {
-		if value := resp.Header.Get(header); value != "" {
+		if value := finalResp.Header.Get(header); value != "" {
 			w.Header().Set(header, value)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-}
-
-func hasTagQueryParam(values url.Values) bool {
-	for key := range values {
-		if strings.EqualFold(key, "tag") {
-			return true
-		}
-	}
-	return false
-}
-
-func cloneValuesWithoutTag(values url.Values) url.Values {
-	cloned := cloneValues(values)
-	for key := range cloned {
-		if strings.EqualFold(key, "tag") {
-			cloned.Del(key)
-		}
-	}
-	return cloned
+	w.WriteHeader(finalResp.StatusCode)
+	_, _ = io.Copy(w, finalResp.Body)
 }
 
 func (a *App) handleUserImageNotFound(w http.ResponseWriter, r *http.Request) {
