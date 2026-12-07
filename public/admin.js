@@ -8,6 +8,7 @@ createApp({
       currentPage: 'dashboard', pages: [
         {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
         {id:'servers', name:'上游节点', icon:'server'},
+        {id:'ua', name:'UA 管理', icon:'smartphone'},
         {id:'sessions', name:'在线播放', icon:'play-circle'},
         {id:'users', name:'用户管理', icon:'users'},
         {id:'proxies', name:'网络代理', icon:'shield'},
@@ -16,6 +17,9 @@ createApp({
       ],
       stats: { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] },
       upstreamList: [], proxyList: [],
+      uaRecent: [], uaResident: [],
+      showUAResidentModal: false, uaResidentForm: { id: null, recentId: '', name: '', userAgent: '', client: '', clientVersion: '', deviceName: '', deviceId: '', accept: '', acceptLanguage: '' },
+      showUAAssignModal: false, uaAssignTarget: null, uaAssignServerIds: [],
       activeSessions: [],
       settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
@@ -86,6 +90,7 @@ createApp({
     refresh() {
       if(this.currentPage === 'dashboard') this.refreshDashboard();
       if(this.currentPage === 'servers') this.refreshServers();
+      if(this.currentPage === 'ua') this.refreshUA();
       if(this.currentPage === 'sessions') this.refreshSessions();
       if(this.currentPage === 'users') this.refreshUsers();
       if(this.currentPage === 'proxies') this.refreshProxies();
@@ -122,7 +127,125 @@ createApp({
     },
     async refreshDashboard() { try { this.stats = await this.api('/admin/api/status'); } catch(e) {} this.refreshClientInfo(); this.$nextTick(()=>lucide.createIcons()); },
     async refreshClientInfo() { try { this.clientInfo = await this.api('/admin/api/client-info'); } catch(e) {} this.$nextTick(()=>lucide.createIcons()); },
-    async refreshServers() { try { this.upstreamList = await this.api('/admin/api/upstream'); } catch(e) { this.upstreamList = []; } try { await this.refreshProxies(); } catch(e) {} this.$nextTick(()=>lucide.createIcons()); },
+    async refreshServers() {
+      try { this.upstreamList = await this.api('/admin/api/upstream'); } catch(e) { this.upstreamList = []; }
+      try { await this.refreshProxies(); } catch(e) {}
+      try { await this.refreshUA(); } catch(e) {}
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async refreshUA() {
+      try {
+        const res = await this.api('/admin/api/ua');
+        this.uaRecent = res.recent || [];
+        this.uaResident = res.resident || [];
+      } catch(e) {
+        this.uaRecent = [];
+        this.uaResident = [];
+      }
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    formatLatency(ms) {
+      if (ms === null || ms === undefined) return '—';
+      return `${ms} ms`;
+    },
+    latencyClass(ms) {
+      if (ms === null || ms === undefined) return 'text-slate-400';
+      if (ms < 300) return 'text-emerald-600';
+      if (ms <= 1000) return 'text-amber-600';
+      return 'text-red-600';
+    },
+    formatConcurrency(s) {
+      const active = (s && s.activeStreams) ? s.activeStreams : 0;
+      const max = (s && s.maxConcurrent) ? s.maxConcurrent : 0;
+      return max > 0 ? `${active} / ${max}` : `${active} / 不限`;
+    },
+    getResidentName(id) {
+      const item = this.uaResident.find(x => x.id === id);
+      return item ? item.name : (id || '未绑定');
+    },
+    async toggleAggregation(s) {
+      const nextEnabled = !(s.aggregationEnabled !== false);
+      try {
+        await this.api('/admin/api/upstream/' + (s.id || s.index) + '/aggregation', {
+          method: 'PATCH',
+          body: JSON.stringify({ aggregationEnabled: nextEnabled })
+        });
+        s.aggregationEnabled = nextEnabled;
+        s.aggregationDisabled = !nextEnabled;
+        await this.refreshDashboard();
+      } catch(e) {
+        alert('切换节点状态失败：' + (e.message || '未知错误'));
+      }
+    },
+    async saveRecentAsResident(r) {
+      const defaultName = [r.client, r.deviceName].filter(Boolean).join(' - ') || '常驻身份';
+      const name = prompt('请输入常驻身份名称：', defaultName);
+      if (!name || !name.trim()) return;
+      try {
+        await this.api('/admin/api/ua/resident', { method: 'POST', body: JSON.stringify({ recentId: r.id, name: name.trim() }) });
+        await this.refreshUA();
+      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+    },
+    openNewResident() {
+      this.uaResidentForm = { id: null, recentId: '', name: '', userAgent: '', client: '', clientVersion: '', deviceName: '', deviceId: '', accept: 'application/json', acceptLanguage: '' };
+      this.showUAResidentModal = true;
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    openEditResident(p) {
+      this.uaResidentForm = { id: p.id, recentId: '', name: p.name || '', userAgent: p.userAgent || '', client: p.client || '', clientVersion: p.clientVersion || '', deviceName: p.deviceName || '', deviceId: p.deviceId || '', accept: p.accept || '', acceptLanguage: p.acceptLanguage || '' };
+      this.showUAResidentModal = true;
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async replaceResidentWithRecent(p, recentId) {
+      if (!confirm(`确定使用最新采集的客户端头替换「${p.name}」吗？绑定服务器将自动重连。`)) return;
+      try {
+        await this.api('/admin/api/ua/resident/' + p.id, { method: 'PATCH', body: JSON.stringify({ recentId }) });
+        await this.refreshUA();
+      } catch(e) { alert('替换失败：' + (e.message || '未知错误')); }
+    },
+    async saveResident() {
+      const f = this.uaResidentForm;
+      if (!f.name || !f.name.trim()) { alert('请填写身份名称'); return; }
+      if (!f.userAgent || !f.userAgent.trim()) { alert('请填写 User-Agent'); return; }
+      try {
+        const body = { name: f.name.trim(), userAgent: f.userAgent.trim(), client: f.client, clientVersion: f.clientVersion, deviceName: f.deviceName, deviceId: f.deviceId, accept: f.accept, acceptLanguage: f.acceptLanguage };
+        if (f.id) {
+          await this.api('/admin/api/ua/resident/' + f.id, { method: 'PATCH', body: JSON.stringify(body) });
+        } else {
+          await this.api('/admin/api/ua/resident', { method: 'POST', body: JSON.stringify(body) });
+        }
+        this.showUAResidentModal = false;
+        await this.refreshUA();
+      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+    },
+    async deleteResident(p) {
+      if (!confirm(`确定删除常驻身份「${p.name}」？`)) return;
+      try {
+        await this.api('/admin/api/ua/resident/' + p.id, { method: 'DELETE' });
+        await this.refreshUA();
+      } catch(e) { alert('删除失败：' + (e.message || '未知错误')); }
+    },
+    async openAssignResident(p) {
+      if (!this.upstreamList || this.upstreamList.length === 0) {
+        try { this.upstreamList = await this.api('/admin/api/upstream'); } catch(e) {}
+      }
+      this.uaAssignTarget = p;
+      this.uaAssignServerIds = (p.bindings || []).map(b => b.id);
+      this.showUAAssignModal = true;
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async saveResidentAssignments() {
+      if (!this.uaAssignTarget) return;
+      try {
+        await this.api('/admin/api/ua/resident/' + this.uaAssignTarget.id + '/assignments', {
+          method: 'POST',
+          body: JSON.stringify({ serverIds: this.uaAssignServerIds })
+        });
+        this.showUAAssignModal = false;
+        await this.refreshUA();
+        await this.refreshServers();
+      } catch(e) { alert('分配失败：' + (e.message || '未知错误')); }
+    },
     async refreshProxies() { try { this.proxyList = await this.api('/admin/api/proxies'); } catch(e) { this.proxyList = []; } this.$nextTick(()=>lucide.createIcons()); },
     async refreshSettings() { try { const s = await this.api('/admin/api/settings'); this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts }; this.adminUsernameOriginal = s.adminUsername || ''; } catch(e) {} },
     async saveSettings() {
@@ -153,8 +276,8 @@ createApp({
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
-    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, password:'', apiKey:'', maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
+    openAddServer() { this.editID = null; this.editIndex = null; this.refreshUA(); this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'passthrough', uaProfileId:'', followRedirects:true, proxyId:null, priorityMetadata:false, aggregationDisabled:false, directRedirect:false, pagedScan:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
+    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.refreshUA(); this.serverForm = { ...s, password:'', apiKey:'', uaProfileId: s.uaProfileId || '', maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
     async saveServer() {
       const target = this.editID !== null && this.editID !== undefined ? this.editID : this.editIndex;
       const m = target === null || target === undefined ? 'POST' : 'PUT';

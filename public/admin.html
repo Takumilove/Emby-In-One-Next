@@ -101,6 +101,8 @@
       <div><h2 class="text-xl md:text-2xl font-bold">{{ pageTitle }}</h2></div>
       <div class="flex flex-wrap gap-2">
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
+        <button v-if="currentPage === 'ua'" @click="openNewResident" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">新建常驻身份</span></button>
+        <button v-if="currentPage === 'ua'" @click="refreshUA" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
         <button v-if="currentPage === 'logs'" @click="refreshLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
@@ -118,13 +120,23 @@
         </div>
       </div>
       <div class="card overflow-x-auto">
-        <table class="w-full min-w-[600px] text-left">
-          <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">服务器</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">播放模式</th><th class="px-6 py-4">状态</th></tr></thead>
+        <table class="w-full min-w-[700px] text-left">
+          <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">服务器</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">播放模式</th><th class="px-6 py-4">启用</th><th class="px-6 py-4">延迟</th><th class="px-6 py-4">并发 / 状态</th></tr></thead>
           <tbody class="divide-y divide-slate-100">
-            <tr v-for="s in stats.upstream" :key="s.name" class="hover:bg-slate-50/50 transition-colors">
-              <td class="px-6 py-4 font-medium">{{ s.name }}</td><td class="px-6 py-4 text-slate-500 text-sm">{{ s.url }}</td>
+            <tr v-for="s in stats.upstream" :key="s.id || s.name" class="hover:bg-slate-50/50 transition-colors">
+              <td class="px-6 py-4 font-medium">{{ s.name }}</td>
+              <td class="px-6 py-4 text-slate-500 text-sm">{{ s.url }}</td>
               <td class="px-6 py-4"><span class="px-2 py-1 bg-slate-100 rounded text-xs">{{ s.playbackMode }}</span></td>
-              <td class="px-6 py-4"><span :class="s.online ? 'text-green-600' : 'text-red-600'" class="flex items-center space-x-2"><span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-500'"></span><span>{{ s.online ? '在线' : '离线' }}</span></span></td>
+              <td class="px-6 py-4 text-xs"><span :class="s.aggregationEnabled !== false ? 'text-emerald-600 font-semibold' : 'text-slate-400'">{{ s.aggregationEnabled !== false ? '已启用' : '已停用' }}</span></td>
+              <td class="px-6 py-4 text-xs font-mono" :class="latencyClass(s.lastLatencyMs)">{{ formatLatency(s.lastLatencyMs) }}</td>
+              <td class="px-6 py-4">
+                <div class="flex items-center space-x-2">
+                  <span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : (s.backoffUntil ? 'bg-amber-500' : 'bg-red-500')"></span>
+                  <span :class="s.online ? 'text-green-600' : (s.backoffUntil ? 'text-amber-600' : 'text-red-600')" class="text-sm font-medium">{{ s.online ? '在线' : (s.backoffUntil ? '退避中' : '离线') }}</span>
+                  <span class="text-xs text-slate-500 font-mono">({{ formatConcurrency(s) }})</span>
+                </div>
+                <div v-if="!s.online && s.lastError" class="text-[11px] text-red-500 truncate max-w-[220px] mt-0.5" :title="s.lastError">{{ s.lastError }}</div>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -133,8 +145,8 @@
 
     <!-- Servers -->
     <div v-if="currentPage === 'servers'" class="card overflow-x-auto">
-      <table class="w-full min-w-[700px] text-left border-collapse">
-        <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">顺序</th><th class="px-6 py-4">名称</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">代理</th><th class="px-6 py-4">权重</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">操作</th></tr></thead>
+      <table class="w-full min-w-[880px] text-left border-collapse">
+        <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">顺序</th><th class="px-6 py-4">名称</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">代理 / 身份</th><th class="px-6 py-4">特性</th><th class="px-6 py-4">启用</th><th class="px-6 py-4">延迟 / 并发</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">操作</th></tr></thead>
         <tbody class="divide-y divide-slate-100">
           <tr v-for="(s, idx) in upstreamList" :key="s.id || s.index" class="hover:bg-slate-50/50">
             <td class="px-6 py-4 flex flex-col space-y-1">
@@ -142,14 +154,109 @@
               <button @click="reorder(idx, idx+1)" :disabled="idx===upstreamList.length-1" class="hover:text-blue-600 disabled:opacity-20"><i data-lucide="chevron-down" class="w-4 h-4"></i></button>
             </td>
             <td class="px-6 py-4 font-medium">{{ s.name }}</td>
-            <td class="px-6 py-4 text-slate-500 text-sm max-w-xs truncate">{{ s.url }}</td>
-            <td class="px-6 py-4 text-sm">{{ getProxyName(s.proxyId) }}</td>
+            <td class="px-6 py-4 text-slate-500 text-sm max-w-[180px] truncate">{{ s.url }}</td>
+            <td class="px-6 py-4 text-xs space-y-1">
+              <div class="text-slate-600">{{ getProxyName(s.proxyId) }}</div>
+              <div class="text-slate-400">
+                <span v-if="s.spoofClient === 'resident'" class="text-indigo-600 font-medium">常驻: {{ getResidentName(s.uaProfileId) }}</span>
+                <span v-else>{{ s.spoofClient || 'none' }}</span>
+              </div>
+            </td>
             <td class="px-6 py-4"><span v-if="s.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span><span v-if="s.directRedirect" class="ml-1 px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-bold">302直通</span><span v-if="s.pagedScan" class="ml-1 px-2 py-0.5 bg-sky-100 text-sky-700 rounded text-xs font-bold">分页扫描</span></td>
-            <td class="px-6 py-4"><span :class="s.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ s.online ? '在线' : '离线' }}</span></td>
+            <td class="px-6 py-4">
+              <button @click="toggleAggregation(s)" role="switch" :aria-checked="s.aggregationEnabled !== false" :title="s.aggregationEnabled !== false ? '点击停用' : '点击启用'"
+                :class="s.aggregationEnabled !== false ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-500 border-slate-200'"
+                class="px-2.5 py-1 rounded-full text-xs font-semibold border transition-colors">
+                {{ s.aggregationEnabled !== false ? '已启用' : '已停用' }}
+              </button>
+            </td>
+            <td class="px-6 py-4 text-xs">
+              <div class="font-mono" :class="latencyClass(s.lastLatencyMs)">{{ formatLatency(s.lastLatencyMs) }}</div>
+              <div class="mt-0.5 font-mono" :class="s.atConcurrencyLimit ? 'text-red-600 font-bold' : 'text-slate-500'">
+                并发 {{ formatConcurrency(s) }}
+                <span v-if="s.atConcurrencyLimit" class="ml-1 px-1 py-0.5 bg-red-50 text-red-600 rounded text-[10px]">满载</span>
+              </div>
+              <div v-if="s.concurrencyLimitHits > 0" class="text-[10px] text-amber-600 mt-0.5">拦截 {{ s.concurrencyLimitHits }} 次</div>
+            </td>
+            <td class="px-6 py-4">
+              <span :class="s.online ? 'bg-green-50 text-green-600 border-green-200' : (s.backoffUntil ? 'bg-amber-50 text-amber-600 border-amber-200' : 'bg-red-50 text-red-600 border-red-200')" class="px-2 py-1 rounded-full text-xs font-bold border">
+                {{ s.online ? '在线' : (s.backoffUntil ? (s.backoffReason === 'rate_limit' ? '限流退避' : '认证退避') : '离线') }}
+              </span>
+              <div v-if="!s.online && s.lastError" class="text-[11px] text-red-500 truncate max-w-[150px] mt-1" :title="s.lastError">{{ s.lastError }}</div>
+            </td>
             <td class="px-6 py-4"><div class="flex space-x-2"><button @click="editServer(s)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button><button @click="reconnectServer(s.id || s.index)" class="p-2 text-slate-400 hover:text-green-600"><i data-lucide="refresh-cw" class="w-4 h-4"></i></button><button @click="deleteServer(s.id || s.index)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- UA Management -->
+    <div v-if="currentPage === 'ua'" class="space-y-6">
+      <div class="card p-4 md:p-6">
+        <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
+          <div>
+            <h3 class="font-bold text-lg">常驻身份库</h3>
+            <p class="text-xs text-slate-500">保存固定客户端设备请求头并分配给上游节点共用，避免随机伪造触发风控。</p>
+          </div>
+        </div>
+        <div v-if="uaResident.length === 0" class="py-8 text-center text-sm text-slate-400 italic">暂无常驻身份，可从下方「最近采集」一键保存或点击右上角手动新建</div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full min-w-[760px] text-left border-collapse">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">
+              <tr><th class="px-4 py-3">名称</th><th class="px-4 py-3">客户端 / 设备</th><th class="px-4 py-3">User-Agent</th><th class="px-4 py-3">已绑定节点</th><th class="px-4 py-3">更新时间</th><th class="px-4 py-3">操作</th></tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 text-sm">
+              <tr v-for="p in uaResident" :key="p.id" class="hover:bg-slate-50/50">
+                <td class="px-4 py-3 font-medium">{{ p.name }}</td>
+                <td class="px-4 py-3 text-xs">
+                  <div>{{ p.client || '—' }} <span v-if="p.clientVersion" class="text-slate-400">{{ p.clientVersion }}</span></div>
+                  <div class="text-slate-400 font-mono truncate max-w-[180px]" :title="p.deviceId">{{ p.deviceName || '—' }}<span v-if="p.deviceId"> ({{ p.deviceId }})</span></div>
+                </td>
+                <td class="px-4 py-3 text-xs font-mono text-slate-600 max-w-xs truncate" :title="p.userAgent">{{ p.userAgent || '—' }}</td>
+                <td class="px-4 py-3 text-xs">
+                  <span v-if="!p.bindings || p.bindings.length === 0" class="text-slate-400">未绑定</span>
+                  <div v-else class="flex flex-wrap gap-1">
+                    <span v-for="b in p.bindings" :key="b.id" class="px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded font-medium">{{ b.name }}</span>
+                  </div>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-500">{{ p.updatedAt ? new Date(p.updatedAt).toLocaleString() : '—' }}</td>
+                <td class="px-4 py-3">
+                  <div class="flex flex-wrap gap-2 text-xs">
+                    <button @click="openAssignResident(p)" class="px-2.5 py-1 rounded border border-indigo-200 text-indigo-600 hover:bg-indigo-50 font-medium">分配节点</button>
+                    <button @click="openEditResident(p)" class="px-2.5 py-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50">编辑</button>
+                    <button v-if="uaRecent.length > 0" @click="replaceResidentWithRecent(p, uaRecent[0].id)" class="px-2.5 py-1 rounded border border-blue-200 text-blue-600 hover:bg-blue-50" title="用最新一次采集替换此身份头">用最新替换</button>
+                    <button @click="deleteResident(p)" class="px-2.5 py-1 rounded border border-red-200 text-red-600 hover:bg-red-50">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card p-4 md:p-6">
+        <div class="mb-4">
+          <h3 class="font-bold text-lg">最近采集（最多 10 条）</h3>
+          <p class="text-xs text-slate-500">管理员使用真实 Emby 客户端登录本网关时自动采集并按完整设备指纹去重。</p>
+        </div>
+        <div v-if="uaRecent.length === 0" class="py-8 text-center text-sm text-slate-400 italic">暂无采集记录，请用客户端以管理员身份登录一次本代理</div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full min-w-[700px] text-left border-collapse">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">
+              <tr><th class="px-4 py-3">采集时间</th><th class="px-4 py-3">客户端 / 设备</th><th class="px-4 py-3">Device ID</th><th class="px-4 py-3">User-Agent</th><th class="px-4 py-3">操作</th></tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 text-sm">
+              <tr v-for="r in uaRecent" :key="r.id" class="hover:bg-slate-50/50">
+                <td class="px-4 py-3 text-xs text-slate-500">{{ r.capturedAt ? new Date(r.capturedAt).toLocaleString() : '—' }}</td>
+                <td class="px-4 py-3 text-xs">{{ r.client || '—' }} <span v-if="r.clientVersion" class="text-slate-400">{{ r.clientVersion }}</span> · {{ r.deviceName || '—' }}</td>
+                <td class="px-4 py-3 text-xs font-mono text-slate-500 max-w-[160px] truncate" :title="r.deviceId">{{ r.deviceId || '—' }}</td>
+                <td class="px-4 py-3 text-xs font-mono text-slate-600 max-w-xs truncate" :title="r.userAgent">{{ r.userAgent || '—' }}</td>
+                <td class="px-4 py-3"><button @click="saveRecentAsResident(r)" class="px-2.5 py-1 rounded border border-blue-200 text-blue-600 hover:bg-blue-50 text-xs font-medium">存为常驻</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
 
     <!-- Proxies -->
@@ -343,7 +450,15 @@
           <div class="sm:col-span-2"><label class="text-sm font-medium">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></textarea><p class="mt-1 text-xs text-slate-400">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。代理模式会在主线路连接失败时自动切换备用线路；直连模式按线路健康状态选择。</p></div>
           <div><label class="text-sm font-medium">认证方式</label><select v-model="serverForm.authType" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="password">用户名/密码</option><option value="apiKey">API Key</option></select></div>
           <div><label class="text-sm font-medium">播放模式</label><select v-model="serverForm.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="proxy">代理模式</option><option value="redirect">直连模式</option></select><p v-if="serverForm.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="text-sm font-medium">UA 伪装</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="none">无</option><option value="passthrough">透传客户端</option><option value="infuse">Infuse</option><option value="custom">自定义</option></select></div>
+          <div><label class="text-sm font-medium">UA 伪装</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="passthrough">透传客户端</option><option value="resident">常驻身份</option><option value="custom">自定义</option><option value="none">无</option><option v-if="serverForm.spoofClient === 'infuse'" value="infuse">Infuse（旧版，建议迁移）</option></select></div>
+          <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2">
+            <label class="text-sm font-medium">绑定常驻身份</label>
+            <select v-model="serverForm.uaProfileId" class="w-full px-4 py-2 border rounded-lg outline-none">
+              <option value="">请选择常驻身份...</option>
+              <option v-for="p in uaResident" :key="p.id" :value="p.id">{{ p.name }} ({{ p.client || p.userAgent }})</option>
+            </select>
+            <p v-if="uaResident.length === 0" class="mt-1 text-xs text-amber-600">当前尚未创建常驻身份，请先前往左侧「UA 管理」页面创建。</p>
+          </div>
           <div><label class="text-sm font-medium">跟随上游重定向</label><select v-model="serverForm.followRedirects" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="mt-1 text-xs text-slate-400">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
           <div><label class="text-sm font-medium">播放 302 直通</label><select v-model="serverForm.directRedirect" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="mt-1 text-xs text-slate-400">代理模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
           <div><label class="text-sm font-medium">合并查询分页扫描</label><select v-model="serverForm.pagedScan" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">单次拉取（默认）</option><option :value="true">200 分页</option></select><p class="mt-1 text-xs text-slate-400">跨服合并条目查询的拉取方式。默认单次 Limit=5000；「200 分页」改为每次 Limit=200 翻页拉满 5000，适合拒绝大 Limit 请求的上游（如魔改 Emby）。</p></div>
@@ -464,6 +579,54 @@
         </div>
       </div>
       <div class="flex justify-end space-x-3 pt-4"><button @click="showProxyModal = false" class="px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button><button @click="testProxyModal" :disabled="proxyTestState.loading" class="px-6 py-2.5 rounded-xl border border-blue-300 text-blue-600 hover:bg-blue-50">测试连接</button><button @click="saveProxy" class="btn-primary px-8 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20">添加代理</button></div>
+    </div>
+  </div>
+
+  <!-- UA Resident Modal -->
+  <div v-if="showUAResidentModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
+    <div class="card w-full max-w-lg p-4 md:p-8 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-center text-xl font-bold">
+        <h3>{{ uaResidentForm.id ? '编辑常驻身份' : '新建常驻身份' }}</h3>
+        <button @click="showUAResidentModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button>
+      </div>
+      <div class="space-y-3">
+        <div><label class="text-sm font-medium">身份名称</label><input type="text" v-model="uaResidentForm.name" placeholder="例如：主力 iPhone Infuse" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">User-Agent（必填）</label><input type="text" v-model="uaResidentForm.userAgent" placeholder="Emby/2.2.0 ..." class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div><label class="text-sm font-medium">X-Emby-Client</label><input type="text" v-model="uaResidentForm.client" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+          <div><label class="text-sm font-medium">X-Emby-Client-Version</label><input type="text" v-model="uaResidentForm.clientVersion" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+          <div><label class="text-sm font-medium">X-Emby-Device-Name</label><input type="text" v-model="uaResidentForm.deviceName" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+          <div><label class="text-sm font-medium">X-Emby-Device-Id</label><input type="text" v-model="uaResidentForm.deviceId" class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></div>
+          <div><label class="text-sm font-medium">Accept</label><input type="text" v-model="uaResidentForm.accept" class="w-full px-4 py-2 border rounded-lg outline-none text-sm"></div>
+          <div><label class="text-sm font-medium">Accept-Language</label><input type="text" v-model="uaResidentForm.acceptLanguage" class="w-full px-4 py-2 border rounded-lg outline-none text-sm"></div>
+        </div>
+      </div>
+      <div class="flex justify-end space-x-3 pt-2">
+        <button @click="showUAResidentModal = false" class="px-5 py-2 rounded-xl text-slate-600 hover:bg-slate-100">取消</button>
+        <button @click="saveResident" class="btn-primary px-6 py-2 rounded-xl font-bold">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- UA Assign Modal -->
+  <div v-if="showUAAssignModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
+    <div class="card w-full max-w-md p-4 md:p-8 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-center text-xl font-bold">
+        <h3>分配服务器 — {{ uaAssignTarget && uaAssignTarget.name }}</h3>
+        <button @click="showUAAssignModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button>
+      </div>
+      <p class="text-xs text-slate-500">勾选的节点将切换为「常驻身份」并使用该身份；取消勾选的节点将恢复为透传模式。</p>
+      <div class="space-y-2 max-h-60 overflow-y-auto">
+        <label v-for="s in upstreamList" :key="s.id" class="flex items-center space-x-2 p-1.5 rounded hover:bg-slate-50 cursor-pointer">
+          <input type="checkbox" :value="s.id" v-model="uaAssignServerIds" class="w-4 h-4 rounded border-slate-300 text-blue-600">
+          <span class="text-sm font-medium">{{ s.name }}</span>
+          <span class="text-xs text-slate-400">({{ s.spoofClient || 'none' }})</span>
+        </label>
+      </div>
+      <div class="flex justify-end space-x-3 pt-2">
+        <button @click="showUAAssignModal = false" class="px-5 py-2 rounded-xl text-slate-600 hover:bg-slate-100">取消</button>
+        <button @click="saveResidentAssignments" class="btn-primary px-6 py-2 rounded-xl font-bold">保存分配</button>
+      </div>
     </div>
   </div>
 </div>
