@@ -9,6 +9,12 @@ import (
 	"sync"
 )
 
+const defaultPasswordScryptN = 16384
+
+// passwordScryptN 生产环境固定为 16384；仅在测试入口 TestMain 启动前调低，
+// 避免数百个业务集成测试在 -race 下重复消耗大量 CPU。
+var passwordScryptN = defaultPasswordScryptN
+
 var strictHashedPasswordPattern = regexp.MustCompile(`(?i)^[0-9a-f]{32}:[0-9a-f]{128}$`)
 
 func IsHashedPassword(stored string) bool {
@@ -20,7 +26,7 @@ func HashPassword(plain string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	derived, err := scryptKey([]byte(plain), salt, 16384, 8, 1, 64)
+	derived, err := scryptKey([]byte(plain), salt, passwordScryptN, 8, 1, 64)
 	if err != nil {
 		return "", err
 	}
@@ -44,7 +50,7 @@ var (
 func dummyPasswordHash() string {
 	dummyHashOnce.Do(func() {
 		salt := make([]byte, 16)
-		derived, err := scryptKey([]byte("emby-in-one-timing-equalizer"), salt, 16384, 8, 1, 64)
+		derived, err := scryptKey([]byte("emby-in-one-timing-equalizer"), salt, passwordScryptN, 8, 1, 64)
 		if err != nil {
 			return
 		}
@@ -75,7 +81,7 @@ func VerifyPassword(plain, stored string) bool {
 	if err != nil {
 		return false
 	}
-	derived, err := scryptKey([]byte(plain), salt, 16384, 8, 1, len(expected))
+	derived, err := scryptKey([]byte(plain), salt, passwordScryptN, 8, 1, len(expected))
 	if err != nil {
 		return false
 	}

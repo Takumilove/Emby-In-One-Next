@@ -110,14 +110,16 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 	randomSort := !localFilter && isRandomSortQuery(r.URL.Query())
+	scanBudget := mergedItemsScanLimit
 	if !localFilter {
 		if randomSort {
 			requestRandomMergedCandidateSet(query)
 		} else {
+			scanBudget = pagedScanBudget(r.URL.Query())
 			requestMergedCandidateSet(query)
 		}
 	}
-	results := a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
+	results := a.fetchItemsAcrossUpstreamsWithBudget(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil, scanBudget)
 	// Root-level listings include the library views themselves; some clients
 	// browse the root through this endpoint instead of /Users/{id}/Views, so
 	// hidden libraries must be dropped here too. Content items are never
@@ -149,7 +151,13 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			a.warnTruncatedMerge(len(asMaps))
 		}
 		a.overlayLocalUserDataItems(r, asMaps)
-		writeJSON(w, http.StatusOK, paginateItems(asMaps, r.URL.Query()))
+		paginated := paginateItems(asMaps, r.URL.Query())
+		if !randomSort {
+			if total := adjustedTruncatedTotal(results, len(asMaps)); total > len(asMaps) {
+				paginated["TotalRecordCount"] = total
+			}
+		}
+		writeJSON(w, http.StatusOK, paginated)
 		return
 	}
 	writeJSON(w, http.StatusOK, merged)
@@ -403,6 +411,10 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestContext, pathTemplate string, query url.Values, body any) []upstreamItemsResult {
+	return a.fetchItemsAcrossUpstreamsWithBudget(ctx, reqCtx, pathTemplate, query, body, mergedItemsScanLimit)
+}
+
+func (a *App) fetchItemsAcrossUpstreamsWithBudget(ctx context.Context, reqCtx *RequestContext, pathTemplate string, query url.Values, body any, scanBudget int) []upstreamItemsResult {
 	clients := a.allowedClients(reqCtx)
 	if len(clients) == 0 {
 		return nil
@@ -419,11 +431,16 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 		tasks[i] = upstreamTask{
 			index: i,
 			fn: func(bgCtx context.Context) upstreamItemsResult {
-				items, err := a.fetchMergedItemsFromUpstream(bgCtx, reqCtx, c, pathTemplate, query, body)
+				items, total, truncated, err := a.fetchMergedItemsFromUpstream(bgCtx, reqCtx, c, pathTemplate, query, body, scanBudget)
 				if err != nil {
 					return upstreamItemsResult{Err: err}
 				}
-				return upstreamItemsResult{ServerID: c.ID, Items: items}
+				return upstreamItemsResult{
+					ServerID:         c.ID,
+					Items:            items,
+					TotalRecordCount: total,
+					Truncated:        truncated,
+				}
 			},
 		}
 	}
@@ -774,7 +791,10 @@ const fallbackUpstreamPageLimit = 100
 // or the scan budget is reached. An upstream that still refuses the capped window is
 // retried once at fallbackUpstreamPageLimit, and pages already collected are kept, so
 // a server with a lower ceiling is narrowed rather than dropped from the merge.
-func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestContext, c *UpstreamClient, pathTemplate string, query url.Values, body any) ([]map[string]any, error) {
+func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestContext, c *UpstreamClient, pathTemplate string, query url.Values, body any, scanBudget int) ([]map[string]any, int, bool, error) {
+	if scanBudget <= 0 || scanBudget > mergedItemsScanLimit {
+		scanBudget = mergedItemsScanLimit
+	}
 	path := strings.Replace(pathTemplate, "%s", c.clientUserID(), 1)
 	collected := make([]map[string]any, 0, upstreamPageLimitCeiling)
 
@@ -800,23 +820,25 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		window := randomMergedScanLimit(query)
 		randomQuery, err := buildQuery(0, window)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		payload, err := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, randomQuery, body)
 		if err != nil {
 			if c.Config.PagedScan && window > fallbackUpstreamPageLimit {
 				retryQuery, qErr := buildQuery(0, fallbackUpstreamPageLimit)
 				if qErr != nil {
-					return nil, qErr
+					return nil, 0, false, qErr
 				}
 				retryPayload, retryErr := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, retryQuery, body)
 				if retryErr == nil {
-					return asItems(retryPayload), nil
+					items := asItems(retryPayload)
+					return items, payloadTotalRecordCount(retryPayload, len(items)), false, nil
 				}
 			}
-			return nil, err
+			return nil, 0, false, err
 		}
-		return asItems(payload), nil
+		items := asItems(payload)
+		return items, payloadTotalRecordCount(payload, len(items)), false, nil
 	}
 
 	if !c.Config.PagedScan {
@@ -825,23 +847,26 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		// refuse a wide window.
 		directQuery, err := buildQuery(0, mergedItemsScanLimit)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		payload, err := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, directQuery, body)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
-		return asItems(payload), nil
+		items := asItems(payload)
+		return items, payloadTotalRecordCount(payload, len(items)), false, nil
 	}
 
-	for len(collected) < mergedItemsScanLimit {
+	upstreamTotal := 0
+	reachedEnd := false
+	for len(collected) < scanBudget {
 		window := upstreamPageLimitCeiling
-		if remaining := mergedItemsScanLimit - len(collected); remaining < window {
+		if remaining := scanBudget - len(collected); remaining < window {
 			window = remaining
 		}
 		pageQuery, err := buildQuery(len(collected), window)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		payload, err := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, pageQuery, body)
 		if err != nil {
@@ -851,38 +876,48 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 			if len(collected) == 0 && window > fallbackUpstreamPageLimit {
 				retryQuery, qErr := buildQuery(0, fallbackUpstreamPageLimit)
 				if qErr != nil {
-					return nil, qErr
+					return nil, 0, false, qErr
 				}
 				retryPayload, retryErr := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, retryQuery, body)
 				if retryErr != nil {
-					return nil, err
+					return nil, 0, false, err
 				}
 				items := asItems(retryPayload)
+				upstreamTotal = payloadTotalRecordCount(retryPayload, len(items))
 				if len(items) < fallbackUpstreamPageLimit {
-					return items, nil
+					return items, upstreamTotal, false, nil
 				}
 				collected = append(collected, items...)
 				continue
 			}
 			if len(collected) > 0 {
-				return collected, nil
+				return collected, max(upstreamTotal, len(collected)), upstreamTotal > len(collected), nil
 			}
-			return nil, err
+			return nil, 0, false, err
 		}
 
 		items := asItems(payload)
+		if upstreamTotal == 0 {
+			upstreamTotal = payloadTotalRecordCount(payload, len(items))
+		}
 		if len(items) == 0 {
+			reachedEnd = true
 			break
 		}
 		collected = append(collected, items...)
 		if len(items) < window {
 			// The upstream had fewer rows than the window asked for, so this was the
 			// last page. Asking again would only return an empty set.
+			reachedEnd = true
 			break
 		}
 	}
 
-	return collected, nil
+	if upstreamTotal < len(collected) {
+		upstreamTotal = len(collected)
+	}
+	truncated := !reachedEnd && len(collected) >= scanBudget && upstreamTotal > len(collected)
+	return collected, upstreamTotal, truncated, nil
 }
 
 // requestMergedCandidateSet asks the upstreams for the candidate set instead of the
@@ -939,6 +974,58 @@ func requestRandomMergedCandidateSet(query url.Values) {
 	query.Del("limit")
 	query.Set("StartIndex", "0")
 	query.Set("Limit", strconv.Itoa(window))
+}
+
+// pagedScanBudget 根据客户端分页参数计算 pagedScan 上游的单服扫描上限。
+// 至少保留单页窗口 upstreamPageLimitCeiling（200），保证跨服去重后有充足余量且兼容窄窗口降级探测；
+// 客户端未传有效 Limit 时回落到全量上限 mergedItemsScanLimit。
+func pagedScanBudget(query url.Values) int {
+	rawLimit := firstQueryValue(query, "Limit", "limit")
+	if rawLimit == "" {
+		return mergedItemsScanLimit
+	}
+	limit, err := strconv.Atoi(rawLimit)
+	if err != nil || limit <= 0 {
+		return mergedItemsScanLimit
+	}
+	startIndex := 0
+	if rawStart := firstQueryValue(query, "StartIndex", "startIndex", "startindex"); rawStart != "" {
+		if v, err := strconv.Atoi(rawStart); err == nil && v > 0 {
+			startIndex = v
+		}
+	}
+	if startIndex >= mergedItemsScanLimit || limit >= mergedItemsScanLimit-startIndex {
+		return mergedItemsScanLimit
+	}
+	needed := startIndex + limit
+	if needed < upstreamPageLimitCeiling {
+		return upstreamPageLimitCeiling
+	}
+	return needed
+}
+
+func payloadTotalRecordCount(payload any, fallback int) int {
+	if m, ok := payload.(map[string]any); ok {
+		if total, ok := numericInt(m["TotalRecordCount"]); ok && total >= fallback {
+			return total
+		}
+	}
+	return fallback
+}
+
+// adjustedTruncatedTotal 在任意 pagedScan 上游因按需预算提前停止翻页时，
+// 取已合并数量与各被截断上游上报总数的最大值作为下界，确保客户端仍可继续翻页。
+func adjustedTruncatedTotal(results []upstreamItemsResult, mergedCount int) int {
+	total := mergedCount
+	for _, res := range results {
+		if res.Err != nil || !res.Truncated {
+			continue
+		}
+		if res.TotalRecordCount > total {
+			total = res.TotalRecordCount
+		}
+	}
+	return total
 }
 
 func requestMergedCandidateSet(query url.Values) {

@@ -457,3 +457,94 @@ func TestRandomSortMergedItemsSkipsFullPagedScan(t *testing.T) {
 		}
 	})
 }
+
+// TestPagedScanOnDemandBudgetStopsAfterClientWindow 验证开启 pagedScan 的常规跨服合并查询
+// 会按客户端 StartIndex+Limit（至少一页 200 条）按需停止翻页，同时保留上游总数供后续继续翻页。
+func TestPagedScanOnDemandBudgetStopsAfterClientWindow(t *testing.T) {
+	makeMovies := func(prefix string, n int) []map[string]any {
+		list := make([]map[string]any, n)
+		for i := 0; i < n; i++ {
+			list[i] = windowMovie(
+				fmt.Sprintf("%s_%03d", prefix, i),
+				fmt.Sprintf("%s_tmdb_%03d", prefix, i),
+				fmt.Sprintf("%s Movie %03d", prefix, i),
+				2026-(i%10),
+			)
+		}
+		return list
+	}
+
+	var reqA, widestA, reqB, widestB atomic.Int64
+	a := &narrowWindowServer{
+		libraryID: "lib-a", libraryName: "Movies A", collType: "movies",
+		movies: makeMovies("a", 500), maxWindow: upstreamPageLimitCeiling,
+		requests: &reqA, widestSeen: &widestA, mu: make(chan struct{}, 1),
+	}
+	b := &narrowWindowServer{
+		libraryID: "lib-b", libraryName: "Movies B", collType: "movies",
+		movies: makeMovies("b", 500), maxWindow: upstreamPageLimitCeiling,
+		requests: &reqB, widestSeen: &widestB, mu: make(chan struct{}, 1),
+	}
+	srvA := a.start(t, "user-a")
+	srvB := b.start(t, "user-b")
+
+	withTempAppConfig(t, twoUpstreamConfigPaged(srvA.URL, srvB.URL, true, true), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		uid := app.Auth.ProxyUserID()
+
+		// 场景 1：首页排序列表 StartIndex=0&Limit=20，每台上游只需拉 1 页（200 条），不再扫满 5000
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+uid+"/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Descending&StartIndex=0&Limit=20",
+			nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		items, _ := payload["Items"].([]any)
+		if len(items) != 20 {
+			t.Fatalf("got %d items, want 20", len(items))
+		}
+		if reqA.Load() != 1 || reqB.Load() != 1 {
+			t.Fatalf("pagedScan first page hit upstreams (%d, %d) times, want (1, 1); windowsA=%v windowsB=%v",
+				reqA.Load(), reqB.Load(), a.seenWindows(), b.seenWindows())
+		}
+		if widestA.Load() != upstreamPageLimitCeiling || widestB.Load() != upstreamPageLimitCeiling {
+			t.Fatalf("windows = (%d, %d), want (%d, %d)",
+				widestA.Load(), widestB.Load(), upstreamPageLimitCeiling, upstreamPageLimitCeiling)
+		}
+		if total, _ := payload["TotalRecordCount"].(float64); int(total) < 500 {
+			t.Fatalf("TotalRecordCount = %v, want >= 500 so clients know more pages exist", payload["TotalRecordCount"])
+		}
+
+		// 场景 2：继续翻页 StartIndex=250&Limit=50，按需扫描上限为 300，每台上游仅拉 2 页（200+100）
+		reqA.Store(0)
+		reqB.Store(0)
+		rr2 := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+uid+"/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Descending&StartIndex=250&Limit=50",
+			nil, token)
+		if rr2.Code != http.StatusOK {
+			t.Fatalf("page2 status = %d, want 200; body=%s", rr2.Code, rr2.Body.String())
+		}
+		var payload2 map[string]any
+		if err := json.Unmarshal(rr2.Body.Bytes(), &payload2); err != nil {
+			t.Fatalf("unmarshal page2: %v", err)
+		}
+		items2, _ := payload2["Items"].([]any)
+		if len(items2) != 50 {
+			t.Fatalf("page2 got %d items, want 50", len(items2))
+		}
+		if reqA.Load() != 2 || reqB.Load() != 2 {
+			t.Fatalf("pagedScan StartIndex=250&Limit=50 hit upstreams (%d, %d) times, want (2, 2)",
+				reqA.Load(), reqB.Load())
+		}
+		if start, _ := payload2["StartIndex"].(float64); int(start) != 250 {
+			t.Fatalf("StartIndex = %v, want 250", payload2["StartIndex"])
+		}
+		if total, _ := payload2["TotalRecordCount"].(float64); int(total) < 500 {
+			t.Fatalf("page2 TotalRecordCount = %v, want >= 500", payload2["TotalRecordCount"])
+		}
+	})
+}

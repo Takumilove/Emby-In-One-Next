@@ -16,6 +16,10 @@ type routeResolution struct {
 type upstreamItemsResult struct {
 	ServerID string
 	Items    []map[string]any
+	// TotalRecordCount 记录上游响应上报的原始总条数，供按需截断扫描时保留分页总数。
+	TotalRecordCount int
+	// Truncated 表示该上游因触及本次扫描预算而提前停止翻页，尚未拉取完其全部数据。
+	Truncated bool
 	// Err distinguishes "this upstream answered with no items" from "this upstream did not
 	// answer", which the index can no longer express now that an empty page is collected
 	// from every server alike.

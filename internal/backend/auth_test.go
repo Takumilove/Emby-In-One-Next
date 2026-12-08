@@ -2,12 +2,23 @@ package backend
 
 import (
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	// 仅在测试进程中调低 scrypt N，避免数百个与密码学无关的集成测试在 -race 下拖慢 CI；
+	// RFC 7914 的 N=16384 标准向量仍由 scrypt_local_test.go 独立校验。
+	passwordScryptN = 16
+	os.Exit(m.Run())
+}
+
 func TestHashAndVerifyPassword(t *testing.T) {
+	if defaultPasswordScryptN != 16384 {
+		t.Fatalf("defaultPasswordScryptN = %d, want 16384", defaultPasswordScryptN)
+	}
 	hashed, err := HashPassword("secret")
 	if err != nil {
 		t.Fatalf("hash password: %v", err)
