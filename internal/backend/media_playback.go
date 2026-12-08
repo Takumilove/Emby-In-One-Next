@@ -165,6 +165,9 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				proxyURL := url.Values{}
 				proxyURL.Set("MediaSourceId", virtualMSID)
 				proxyURL.Set("Static", "true")
+				if deviceID != "" {
+					proxyURL.Set(proxyDeviceIDQueryParam, deviceID)
+				}
 				if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
 					proxyURL.Set("api_key", reqCtx.ProxyToken)
 				}
@@ -184,6 +187,9 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					queryValues.Del("ApiKey")
 					if originalMSID != "" {
 						queryValues.Set("MediaSourceId", virtualMSID)
+					}
+					if deviceID != "" {
+						queryValues.Set(proxyDeviceIDQueryParam, deviceID)
 					}
 					if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
 						queryValues.Set("api_key", reqCtx.ProxyToken)
@@ -254,7 +260,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		// actually start a stream.
 		if limiterUserID, ok := a.playbackLimiterKey(reqCtx, r, resolved.ServerID); ok {
 			a.PlaybackLimiter.StopSession(sessionKey)
-			a.PlaybackLimiter.Stop(limiterUserID, resolved.ServerID)
+			a.PlaybackLimiter.ReleaseStreamSlotIfUnused(limiterUserID, resolved.ServerID)
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to fetch playback info from upstream"})
 		return

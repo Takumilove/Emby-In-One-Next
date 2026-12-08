@@ -39,6 +39,9 @@ func (a *App) handleAudioProxy(w http.ResponseWriter, r *http.Request) {
 func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRoute) {
 	virtualItemID := r.PathValue("itemId")
 	query := cloneValues(r.URL.Query())
+	// 消费代理内部透传的设备标识，避免在后续转发或 302 重定向中泄露给上游 Emby
+	proxyDeviceID := strings.TrimSpace(query.Get(proxyDeviceIDQueryParam))
+	query.Del(proxyDeviceIDQueryParam)
 	if a.Logger != nil {
 		// The client's query may carry its own token; log only the safe shape.
 		a.Logger.Debugf("%s request: itemId=%s, query=%s", route.label, virtualItemID, formatValuesForLog(query))
@@ -65,7 +68,7 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	// /Videos/{itemId}/{mediaSourceId}/Subtitles/...  or  .../Attachments/...
 	rest = resolveMediaSourceInPath(rest, a.IDStore)
 
-	client, originalID, ok := a.resolveStreamTarget(w, r, resolved, virtualItemID, query)
+	client, originalID, ok := a.resolveStreamTarget(w, r, resolved, virtualItemID, query, proxyDeviceID)
 	if !ok {
 		return
 	}
@@ -252,7 +255,7 @@ func hasSensitiveRedirectCredential(target, upstreamToken string) bool {
 // resolveStreamTarget returns the client and the original item id to stream from.
 // A MediaSourceId that lives on another upstream switches the target, subject to the
 // same server permission and concurrency rules as the primary instance.
-func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolved *routeResolution, virtualItemID string, query url.Values) (*UpstreamClient, string, bool) {
+func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolved *routeResolution, virtualItemID string, query url.Values, proxyDeviceID string) (*UpstreamClient, string, bool) {
 	virtualMediaSourceID := query.Get("MediaSourceId")
 	if virtualMediaSourceID == "" {
 		return resolved.Client, resolved.OriginalID, true
@@ -281,7 +284,7 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 	if a.Logger != nil {
 		a.Logger.Infof("Stream: switching to server [%s] for MediaSourceId %s", target.Name, virtualMediaSourceID)
 	}
-	if !a.switchPlaybackSlot(w, r, mediaSource.ServerID, resolved.ServerID, virtualItemID) {
+	if !a.switchPlaybackSlot(w, r, mediaSource.ServerID, resolved.ServerID, virtualItemID, proxyDeviceID) {
 		return nil, "", false
 	}
 	// Prefer this server's own copy of the item when it has one.
@@ -296,7 +299,7 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 // switchPlaybackSlot enforces the concurrency limit on the server that will serve
 // the stream and releases the previously held slot. Writes 429 and returns false
 // when the target server is already at its limit.
-func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetID, previousID string, virtualItemID string) bool {
+func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetID, previousID string, virtualItemID string, proxyDeviceID string) bool {
 	reqCtx := requestContextFrom(r.Context())
 	if a.PlaybackLimiter == nil || reqCtx == nil || reqCtx.ProxyUser == nil || reqCtx.ProxyUser.Role == "admin" {
 		return true
@@ -324,7 +327,10 @@ func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetI
 		}
 	}
 
-	clientName, clientVer, deviceName, deviceID := extractClientDeviceInfo(r)
+	clientName, clientVer, deviceName, deviceID, explicitDeviceID := extractClientDeviceInfoWithSource(r)
+	if !explicitDeviceID && proxyDeviceID != "" {
+		deviceID = proxyDeviceID
+	}
 	sessionKey := buildSessionKey(reqCtx.ProxyUser.UserID, deviceID)
 
 	allowed, reason := a.PlaybackLimiter.TryStartSession(&ActiveSession{
@@ -347,7 +353,7 @@ func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetI
 		return false
 	}
 	if previousID != "" && previousID != targetID {
-		a.PlaybackLimiter.Stop(reqCtx.ProxyUser.UserID, previousID)
+		a.PlaybackLimiter.ReleaseStreamSlotIfUnused(reqCtx.ProxyUser.UserID, previousID)
 	}
 	return true
 }

@@ -11,7 +11,13 @@ import (
 	"time"
 )
 
-const playbackHeartbeatTimeout = 3 * time.Minute
+const (
+	playbackHeartbeatTimeout = 3 * time.Minute
+	// proxyDeviceIDQueryParam 是代理在 PlaybackInfo 下发的流地址中附带的内部设备标识，
+	// 用于让播放器内核（如 mpv/FFmpeg）发起的拉流请求关联回同一 PlaybackInfo 会话，
+	// 在转发或重定向至上游前会被剥离。
+	proxyDeviceIDQueryParam = "_eio_did"
+)
 
 type streamKey struct {
 	UserID   string
@@ -129,6 +135,15 @@ func (l *PlaybackLimiter) TryStartSession(sess *ActiveSession, serverMaxConcurre
 	// 2. 同一用户在同一设备上切换媒体：直接复用已有插槽并刷新心跳
 	if existing, ok := l.sessions[sess.SessionKey]; ok {
 		if now.Sub(existing.LastHeartbeat) < playbackHeartbeatTimeout {
+			// 若本次在同一设备上跨服切源，目标服务器仍需受其服务器总并发上限约束
+			if sess.ServerID != "" && sess.ServerID != existing.ServerID && serverMaxConcurrent > 0 {
+				serverCount := l.countActiveForServerLocked(sess.ServerID)
+				if serverCount >= serverMaxConcurrent {
+					l.serverLimitHits[sess.ServerID]++
+					return false, fmt.Sprintf("已达到服务器最大同时播放数限制 (%d)", serverMaxConcurrent)
+				}
+			}
+			oldServerID := existing.ServerID
 			existing.ItemID = sess.ItemID
 			if sess.ItemName != "" {
 				existing.ItemName = sess.ItemName
@@ -153,6 +168,9 @@ func (l *PlaybackLimiter) TryStartSession(sess *ActiveSession, serverMaxConcurre
 			l.streams[streamKey{UserID: sess.UserID, ServerID: sess.ServerID}] = &streamEntry{
 				ItemID:        sess.ItemID,
 				LastHeartbeat: now,
+			}
+			if oldServerID != "" && oldServerID != existing.ServerID {
+				l.releaseStreamSlotIfUnusedLocked(sess.UserID, oldServerID, now)
 			}
 			return true, ""
 		}
@@ -288,6 +306,26 @@ func (l *PlaybackLimiter) Stop(userID string, serverID string) {
 			delete(l.sessions, key)
 		}
 	}
+}
+
+// ReleaseStreamSlotIfUnused 仅当该用户在指定服务器上已无活跃会话时，才清理遗留的流槽位记录。
+// 用于跨服切源场景，避免误删同一用户其他设备仍在旧服务器上播放的会话。
+func (l *PlaybackLimiter) ReleaseStreamSlotIfUnused(userID string, serverID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releaseStreamSlotIfUnusedLocked(userID, serverID, time.Now())
+}
+
+func (l *PlaybackLimiter) releaseStreamSlotIfUnusedLocked(userID string, serverID string, now time.Time) {
+	if userID == "" || serverID == "" {
+		return
+	}
+	for _, sess := range l.sessions {
+		if sess.UserID == userID && sess.ServerID == serverID && now.Sub(sess.LastHeartbeat) < playbackHeartbeatTimeout {
+			return
+		}
+	}
+	delete(l.streams, streamKey{UserID: userID, ServerID: serverID})
 }
 
 // StopSession 按会话键移除活动会话
@@ -462,8 +500,14 @@ func hashString(s string) string {
 
 // extractClientDeviceInfo 从 HTTP 请求头、复合认证头或 URL 查询参数中提取客户端及设备元数据
 func extractClientDeviceInfo(r *http.Request) (client, clientVersion, deviceName, deviceID string) {
+	client, clientVersion, deviceName, deviceID, _ = extractClientDeviceInfoWithSource(r)
+	return client, clientVersion, deviceName, deviceID
+}
+
+// extractClientDeviceInfoWithSource 提取客户端与设备元数据，并标记 deviceID 是否由请求显式提供
+func extractClientDeviceInfoWithSource(r *http.Request) (client, clientVersion, deviceName, deviceID string, explicitDeviceID bool) {
 	if r == nil {
-		return "Unknown", "", "Unknown Device", "unknown"
+		return "Unknown", "", "Unknown Device", "unknown", false
 	}
 
 	client = r.Header.Get("X-Emby-Client")
@@ -540,7 +584,9 @@ func extractClientDeviceInfo(r *http.Request) (client, clientVersion, deviceName
 	if deviceName == "" {
 		deviceName = client
 	}
-	if deviceID == "" {
+	if deviceID != "" {
+		explicitDeviceID = true
+	} else {
 		remote := r.RemoteAddr
 		if colon := strings.LastIndex(remote, ":"); colon != -1 {
 			remote = remote[:colon]
@@ -548,5 +594,5 @@ func extractClientDeviceInfo(r *http.Request) (client, clientVersion, deviceName
 		deviceID = "dev_" + hashString(remote + "_" + r.Header.Get("User-Agent"))
 	}
 
-	return client, clientVersion, deviceName, deviceID
+	return client, clientVersion, deviceName, deviceID, explicitDeviceID
 }
