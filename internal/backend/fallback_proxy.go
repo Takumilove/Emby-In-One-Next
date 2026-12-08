@@ -119,8 +119,30 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 	serverID := ""
 	var targetClient *UpstreamClient
 
+	// 若查询参数携带虚拟 MediaSourceId（例如 /Items/{id}/ThumbnailSet?MediaSourceId=...），
+	// 优先按该媒体源归属的上游选服，避免多源合并条目把副源的 MediaSourceId 发往主服。
+	if msID := firstQueryValueCaseInsensitive(query, "MediaSourceId"); msID != "" {
+		if msResolved := a.IDStore.ResolveVirtualID(msID); msResolved != nil {
+			if a.isServerAllowed(reqCtx, msResolved.ServerID) {
+				if client := a.Upstream.ClientByID(msResolved.ServerID); client != nil && client.IsOnline() {
+					targetClient = client
+					serverID = msResolved.ServerID
+				}
+			}
+		}
+	}
+
 	for _, candidate := range fallbackVirtualIDPattern.FindAllString(r.URL.Path, -1) {
 		if resolved := a.IDStore.ResolveVirtualID(candidate); resolved != nil {
+			if targetClient != nil {
+				// 已由 MediaSourceId 锁定目标上游：优先用该服对应的条目原始 ID 重写路径
+				if origID, ok := originalIDForServer(resolved, serverID); ok {
+					rewrittenPath = strings.ReplaceAll(rewrittenPath, candidate, origID)
+				} else {
+					rewrittenPath = strings.ReplaceAll(rewrittenPath, candidate, resolved.OriginalID)
+				}
+				continue
+			}
 			// Try primary
 			if a.isServerAllowed(reqCtx, resolved.ServerID) {
 				if client := a.Upstream.ClientByID(resolved.ServerID); client != nil && client.IsOnline() {
@@ -147,7 +169,7 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 		}
 	}
 
-	if rewritten, sid, found := rewriteIDQueryValues(query, a.IDStore); found {
+	if rewritten, sid, found := rewriteIDQueryValuesForServer(query, a.IDStore, serverID); found {
 		query = url.Values(rewritten)
 		if targetClient == nil {
 			if a.isServerAllowed(reqCtx, sid) {
@@ -173,6 +195,20 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 		serverID = targetClient.ID
 	}
 	return targetClient, rewrittenPath, serverID, query, false
+}
+
+func firstQueryValueCaseInsensitive(query url.Values, name string) string {
+	for key, values := range query {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, v := range values {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 // decodeFallbackBody reads the client body once. A JSON-declared body is decoded

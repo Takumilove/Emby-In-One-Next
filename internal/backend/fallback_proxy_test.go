@@ -143,3 +143,59 @@ func TestFallbackProxyDoesNotForwardStaleContentLength(t *testing.T) {
 		}
 	})
 }
+
+// TestFallbackProxyRoutesByMediaSourceID 验证 /Items/{id}/ThumbnailSet?MediaSourceId=... 等回退请求
+// 在多源合并条目上优先按 MediaSourceId 归属路由到对应上游，并用该服的条目原始 ID 重写路径。
+func TestFallbackProxyRoutesByMediaSourceID(t *testing.T) {
+	var primaryHits int
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		default:
+			primaryHits++
+			http.NotFound(w, r)
+		}
+	}))
+	defer primary.Close()
+
+	var secondaryPath, secondaryMSID string
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-b", "User": map[string]any{"Id": "user-b"}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/ThumbnailSet"):
+			secondaryPath = r.URL.Path
+			secondaryMSID = r.URL.Query().Get("MediaSourceId")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Thumbnails": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer secondary.Close()
+
+	withTempAppConfig(t, dualUpstreamConfig(primary.URL, secondary.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		srvA := app.Upstream.Clients()[0].ID
+		srvB := app.Upstream.Clients()[1].ID
+
+		virtualItem := app.IDStore.GetOrCreateVirtualID("636354", srvA)
+		app.IDStore.AssociateAdditionalInstance(virtualItem, "e01M90G3P2RY5DPXCHYKQQZFCPG", srvB)
+		virtualMS := app.IDStore.GetOrCreateVirtualID("e01M90G3PD42JHJH4E0HKSX1DXR", srvB)
+
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Items/"+virtualItem+"/ThumbnailSet?MediaSourceId="+virtualMS, nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("ThumbnailSet status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+		}
+		if primaryHits != 0 {
+			t.Fatalf("primary received %d request(s), want 0", primaryHits)
+		}
+		if secondaryPath != "/Items/e01M90G3P2RY5DPXCHYKQQZFCPG/ThumbnailSet" {
+			t.Fatalf("secondary path = %q, want %q", secondaryPath, "/Items/e01M90G3P2RY5DPXCHYKQQZFCPG/ThumbnailSet")
+		}
+		if secondaryMSID != "e01M90G3PD42JHJH4E0HKSX1DXR" {
+			t.Fatalf("secondary MediaSourceId = %q, want %q", secondaryMSID, "e01M90G3PD42JHJH4E0HKSX1DXR")
+		}
+	})
+}

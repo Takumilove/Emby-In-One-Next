@@ -162,6 +162,12 @@ func recordItemImageTags(item map[string]any, fallbackVirtualID string, serverID
 }
 
 func rewriteIDQueryValues(values map[string][]string, idStore *IDStore) (map[string][]string, string, bool) {
+	return rewriteIDQueryValuesForServer(values, idStore, "")
+}
+
+// rewriteIDQueryValuesForServer 将查询参数中的虚拟 ID 重写为上游原始 ID；
+// 当指定了 preferredServerID 且虚拟 ID 在该服存在多源实例时，优先使用该服对应的原始 ID。
+func rewriteIDQueryValuesForServer(values map[string][]string, idStore *IDStore, preferredServerID string) (map[string][]string, string, bool) {
 	if values == nil {
 		return map[string][]string{}, "", false
 	}
@@ -173,9 +179,17 @@ func rewriteIDQueryValues(values map[string][]string, idStore *IDStore) (map[str
 		for i, raw := range cloned {
 			if _, ok := simpleIDFields[key]; ok || key == "PlaySessionId" || key == "SessionId" || strings.EqualFold(key, "MediaSourceId") {
 				if resolved := idStore.ResolveVirtualID(raw); resolved != nil {
-					cloned[i] = resolved.OriginalID
+					origID := resolved.OriginalID
+					resolvedServerID := resolved.ServerID
+					if preferredServerID != "" {
+						if preferredOrig, ok := originalIDForServer(resolved, preferredServerID); ok {
+							origID = preferredOrig
+							resolvedServerID = preferredServerID
+						}
+					}
+					cloned[i] = origID
 					if !serverDetected {
-						serverID = resolved.ServerID
+						serverID = resolvedServerID
 						serverDetected = true
 					}
 				}
@@ -184,4 +198,19 @@ func rewriteIDQueryValues(values map[string][]string, idStore *IDStore) (map[str
 		out[key] = cloned
 	}
 	return out, serverID, serverDetected
+}
+
+func originalIDForServer(resolved *ResolvedID, serverID string) (string, bool) {
+	if resolved == nil || serverID == "" {
+		return "", false
+	}
+	if resolved.ServerID == serverID {
+		return resolved.OriginalID, true
+	}
+	for _, other := range resolved.OtherInstances {
+		if other.ServerID == serverID {
+			return other.OriginalID, true
+		}
+	}
+	return "", false
 }
