@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -108,8 +109,13 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
+	randomSort := !localFilter && isRandomSortQuery(r.URL.Query())
 	if !localFilter {
-		requestMergedCandidateSet(query)
+		if randomSort {
+			requestRandomMergedCandidateSet(query)
+		} else {
+			requestMergedCandidateSet(query)
+		}
 	}
 	results := a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
 	// Root-level listings include the library views themselves; some clients
@@ -134,7 +140,12 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, paginateItems(kept, r.URL.Query()))
 			return
 		}
-		if len(asMaps) >= mergedItemsScanLimit {
+		if randomSort && len(asMaps) > 1 {
+			rand.Shuffle(len(asMaps), func(i, j int) {
+				asMaps[i], asMaps[j] = asMaps[j], asMaps[i]
+			})
+		}
+		if !randomSort && len(asMaps) >= mergedItemsScanLimit {
 			a.warnTruncatedMerge(len(asMaps))
 		}
 		a.overlayLocalUserDataItems(r, asMaps)
@@ -783,6 +794,31 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		return pageQuery, nil
 	}
 
+	// 随机排序每次请求上游都会重新洗牌，跨页扫描至 5000 条既无分页稳定性又会放大延迟和风控压力，
+	// 因此无论是否开启 PagedScan，每个上游仅拉取单页随机样本即可。
+	if isRandomSortQuery(query) {
+		window := randomMergedScanLimit(query)
+		randomQuery, err := buildQuery(0, window)
+		if err != nil {
+			return nil, err
+		}
+		payload, err := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, randomQuery, body)
+		if err != nil {
+			if c.Config.PagedScan && window > fallbackUpstreamPageLimit {
+				retryQuery, qErr := buildQuery(0, fallbackUpstreamPageLimit)
+				if qErr != nil {
+					return nil, qErr
+				}
+				retryPayload, retryErr := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, retryQuery, body)
+				if retryErr == nil {
+					return asItems(retryPayload), nil
+				}
+			}
+			return nil, err
+		}
+		return asItems(payload), nil
+	}
+
 	if !c.Config.PagedScan {
 		// The default: one wide request, the way the upstream would be asked if the
 		// proxy were not merging. Paging is opt-in per upstream for servers that
@@ -856,6 +892,55 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 // size rather than the library size, telling the client there is no page 2. The value
 // is only a default for the shared query: fetchMergedItemsFromUpstream decides the
 // per-request window itself, per upstream.
+// defaultRandomMergedLimit 是随机排序合并查询在客户端未显式提供 Limit 时的单服默认采样数。
+const defaultRandomMergedLimit = 50
+
+func isRandomSortQuery(query url.Values) bool {
+	raw := firstQueryValue(query, "SortBy", "sortBy", "sortby")
+	if raw == "" {
+		return false
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "Random") {
+			return true
+		}
+	}
+	return false
+}
+
+// randomMergedScanLimit 根据客户端的 StartIndex 和 Limit 计算单服随机采样窗口，上限不超过单页窗口。
+func randomMergedScanLimit(query url.Values) int {
+	limit := defaultRandomMergedLimit
+	if raw := firstQueryValue(query, "Limit", "limit"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	startIndex := 0
+	if raw := firstQueryValue(query, "StartIndex", "startIndex", "startindex"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			startIndex = v
+		}
+	}
+	needed := startIndex + limit
+	if needed <= 0 {
+		needed = defaultRandomMergedLimit
+	}
+	if needed > upstreamPageLimitCeiling {
+		needed = upstreamPageLimitCeiling
+	}
+	return needed
+}
+
+func requestRandomMergedCandidateSet(query url.Values) {
+	window := randomMergedScanLimit(query)
+	query.Del("startIndex")
+	query.Del("startindex")
+	query.Del("limit")
+	query.Set("StartIndex", "0")
+	query.Set("Limit", strconv.Itoa(window))
+}
+
 func requestMergedCandidateSet(query url.Values) {
 	query.Set("StartIndex", "0")
 	query.Set("Limit", strconv.Itoa(mergedItemsScanLimit))

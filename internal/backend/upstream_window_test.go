@@ -380,3 +380,80 @@ func TestUnmarkedUpstreamGetsOneWideRequest(t *testing.T) {
 		}
 	})
 }
+
+// TestRandomSortMergedItemsSkipsFullPagedScan 验证 SortBy=Random 的跨服合并查询（如首页随机推荐）
+// 即使上游启用了 pagedScan，也不会翻页扫描到 5000 条，每个上游仅拉取单页随机样本。
+func TestRandomSortMergedItemsSkipsFullPagedScan(t *testing.T) {
+	makeMovies := func(prefix string, n int) []map[string]any {
+		list := make([]map[string]any, n)
+		for i := 0; i < n; i++ {
+			list[i] = windowMovie(fmt.Sprintf("%s_%d", prefix, i), fmt.Sprintf("%s_tmdb_%d", prefix, i), fmt.Sprintf("%s Movie %d", prefix, i), 2020+(i%5))
+		}
+		return list
+	}
+
+	var reqA, widestA, reqB, widestB atomic.Int64
+	srvA := (&narrowWindowServer{
+		libraryID: "lib-a", libraryName: "Movies A", collType: "movies",
+		movies: makeMovies("a", 500), maxWindow: upstreamPageLimitCeiling,
+		requests: &reqA, widestSeen: &widestA,
+	}).start(t, "user-a")
+	srvB := (&narrowWindowServer{
+		libraryID: "lib-b", libraryName: "Movies B", collType: "movies",
+		movies: makeMovies("b", 500), maxWindow: upstreamPageLimitCeiling,
+		requests: &reqB, widestSeen: &widestB,
+	}).start(t, "user-b")
+
+	withTempAppConfig(t, twoUpstreamConfigPaged(srvA.URL, srvB.URL, true, true), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		uid := app.Auth.ProxyUserID()
+
+		// 场景 1：小 Limit=20，每台上游只应收到 1 次 Limit=20 的请求
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+uid+"/Items?IncludeItemTypes=Movie&Recursive=true&SortBy=Random&StartIndex=0&Limit=20", nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		items, _ := payload["Items"].([]any)
+		if len(items) != 20 {
+			t.Fatalf("got %d items, want 20", len(items))
+		}
+		if reqA.Load() != 1 || reqB.Load() != 1 {
+			t.Fatalf("random query hit upstreams (%d, %d) times, want (1, 1)", reqA.Load(), reqB.Load())
+		}
+		if widestA.Load() != 20 || widestB.Load() != 20 {
+			t.Fatalf("random query windows = (%d, %d), want (20, 20)", widestA.Load(), widestB.Load())
+		}
+
+		// 场景 2：Hills 开屏常见 Limit=200，仍只应各发 1 次请求，不能循环翻页到 5000
+		reqA.Store(0)
+		reqB.Store(0)
+		widestA.Store(0)
+		widestB.Store(0)
+
+		rr2 := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+uid+"/Items?IncludeItemTypes=Movie&Recursive=true&SortBy=Random&StartIndex=0&Limit=200", nil, token)
+		if rr2.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rr2.Code, rr2.Body.String())
+		}
+		var payload2 map[string]any
+		if err := json.Unmarshal(rr2.Body.Bytes(), &payload2); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		items2, _ := payload2["Items"].([]any)
+		if len(items2) != 200 {
+			t.Fatalf("got %d items, want 200", len(items2))
+		}
+		if reqA.Load() != 1 || reqB.Load() != 1 {
+			t.Fatalf("Limit=200 random query hit upstreams (%d, %d) times, want (1, 1)", reqA.Load(), reqB.Load())
+		}
+		if widestA.Load() != upstreamPageLimitCeiling || widestB.Load() != upstreamPageLimitCeiling {
+			t.Fatalf("Limit=200 random query windows = (%d, %d), want (%d, %d)",
+				widestA.Load(), widestB.Load(), upstreamPageLimitCeiling, upstreamPageLimitCeiling)
+		}
+	})
+}
