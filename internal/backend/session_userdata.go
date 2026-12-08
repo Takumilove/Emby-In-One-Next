@@ -50,22 +50,7 @@ func decodeOptionalJSON(r *http.Request) (any, error) {
 }
 
 func (a *App) translateSessionBodyIDs(body map[string]any) (string, bool) {
-	// Resolve each ID independently to its OWN server's original value.
-	// This matches the Node.js reference implementation where each virtual ID
-	// is translated to its own server's original regardless of the target server.
-	//
-	// Target server priority: ItemId → MediaSourceId → PlaySessionId → ActiveStream.
-	// This ensures session events are routed to the server that owns the episode
-	// (ItemId), not the server that owns the media source. The upstream Emby
-	// associates resume/progress data with ItemId, so the ItemId must be valid
-	// on the target server.
-
-	type resolvedID struct {
-		OriginalID string
-		ServerID   string
-	}
-
-	resolutions := map[string]*resolvedID{} // key → resolved
+	resolutions := map[string]*ResolvedID{}
 	for _, key := range []string{"ItemId", "MediaSourceId", "PlaySessionId"} {
 		text, _ := body[key].(string)
 		if text == "" {
@@ -76,20 +61,32 @@ func (a *App) translateSessionBodyIDs(body map[string]any) (string, bool) {
 			resolved = a.IDStore.ResolveByOriginalID(text)
 		}
 		if resolved != nil {
-			resolutions[key] = &resolvedID{
-				OriginalID: resolved.OriginalID,
-				ServerID:   resolved.ServerID,
-			}
+			resolutions[key] = resolved
 			body[key] = resolved.OriginalID
 		}
 	}
 
-	// Determine target server: prefer ItemId's server (matches Node.js)
+	// 多源合并条目切到副源播放时，若 MediaSourceId 归属的服务器在 ItemId 的副本列表中存在，
+	// 优先把会话上报路由到实际出流的服务器，并将 ItemId 改写为该服对应的原始 ID，
+	// 避免在线播放监控、观影统计和上游进度上报错误记到主服。
 	serverID := ""
-	for _, key := range []string{"ItemId", "MediaSourceId", "PlaySessionId"} {
-		if r, ok := resolutions[key]; ok {
-			serverID = r.ServerID
-			break
+	if itemRes, hasItem := resolutions["ItemId"]; hasItem {
+		if msRes, hasMS := resolutions["MediaSourceId"]; hasMS {
+			if targetItemOrig, ok := originalIDForServer(itemRes, msRes.ServerID); ok {
+				serverID = msRes.ServerID
+				body["ItemId"] = targetItemOrig
+			}
+		}
+	}
+
+	// 非多源副本场景仍沿用 ItemId → MediaSourceId → PlaySessionId 优先级，
+	// 确保 ItemId 在目标上游有效。
+	if serverID == "" {
+		for _, key := range []string{"ItemId", "MediaSourceId", "PlaySessionId"} {
+			if r, ok := resolutions[key]; ok {
+				serverID = r.ServerID
+				break
+			}
 		}
 	}
 

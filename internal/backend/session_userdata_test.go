@@ -380,3 +380,112 @@ func TestUserStateRoutesResolveIDsAndRewriteJSONResponses(t *testing.T) {
 		}
 	})
 }
+
+// TestMergedItemSessionRoutesToMediaSourceServer 验证多源合并条目在副服播放时，
+// Playing / Progress / Stopped 均路由到 MediaSourceId 归属的副服，并改写为副服对应的原始 ItemId，
+// 同时在线播放会话与观影统计也记录在副服而非主服。
+func TestMergedItemSessionRoutesToMediaSourceServer(t *testing.T) {
+	var hitA atomic.Int32
+	var playingBodyB atomic.Value
+	var progressBodyB atomic.Value
+	var stoppedBodyB atomic.Value
+
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodPost && (r.URL.Path == "/Sessions/Playing" || r.URL.Path == "/Sessions/Playing/Progress" || r.URL.Path == "/Sessions/Playing/Stopped"):
+			hitA.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer serverA.Close()
+
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-b", "User": map[string]any{"Id": "user-b"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/Sessions/Playing":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			playingBodyB.Store(body)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/Sessions/Playing/Progress":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			progressBodyB.Store(body)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/Sessions/Playing/Stopped":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			stoppedBodyB.Store(body)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer serverB.Close()
+
+	config := fmt.Sprintf("server:\n  port: 8096\n  name: \"Test\"\n  id: \"srv\"\n\nadmin:\n  username: \"admin\"\n  password: \"secret\"\n\nplayback:\n  mode: \"proxy\"\n\ntimeouts:\n  api: 30000\n  global: 15000\n  login: 10000\n  healthCheck: 10000\n  healthInterval: 60000\n\nproxies: []\nupstream:\n  - name: \"Cherry\"\n    url: %q\n    username: \"u1\"\n    password: \"p1\"\n  - name: \"UHD\"\n    url: %q\n    username: \"u2\"\n    password: \"p2\"\n", serverA.URL, serverB.URL)
+
+	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		srvA := app.Upstream.Clients()[0].ID
+		srvB := app.Upstream.Clients()[1].ID
+
+		virtualItem := app.IDStore.GetOrCreateVirtualID("636354", srvA)
+		app.IDStore.AssociateAdditionalInstance(virtualItem, "e01M90G3P2RY5DPXCHYKQQZFCPG", srvB)
+		virtualMS := app.IDStore.GetOrCreateVirtualID("e01M90G3PD42JHJH4E0HKSX1DXR", srvB)
+
+		body := map[string]any{
+			"ItemId":        virtualItem,
+			"MediaSourceId": virtualMS,
+			"PositionTicks": 54321,
+		}
+
+		// 先上报 Playing，校验在线播放记录挂在副服 B 上
+		rr := doJSONRequest(t, handler, http.MethodPost, "/Sessions/Playing", body, token)
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("Playing status = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		if got := app.PlaybackLimiter.CountForServer(srvA); got != 0 {
+			t.Fatalf("CountForServer(Cherry) = %d, want 0", got)
+		}
+		if got := app.PlaybackLimiter.CountForServer(srvB); got != 1 {
+			t.Fatalf("CountForServer(UHD) = %d, want 1", got)
+		}
+
+		for _, route := range []string{"/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"} {
+			rr = doJSONRequest(t, handler, http.MethodPost, route, body, token)
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("%s status = %d, body=%s", route, rr.Code, rr.Body.String())
+			}
+		}
+
+		if got := hitA.Load(); got != 0 {
+			t.Fatalf("primary server received %d session event(s), want 0", got)
+		}
+		for _, tc := range []struct {
+			name string
+			val  atomic.Value
+		}{
+			{"playing", playingBodyB},
+			{"progress", progressBodyB},
+			{"stopped", stoppedBodyB},
+		} {
+			raw := tc.val.Load()
+			payload, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s payload not received on server B: %#v", tc.name, raw)
+			}
+			if payload["ItemId"] != "e01M90G3P2RY5DPXCHYKQQZFCPG" {
+				t.Fatalf("%s ItemId = %v, want UHD original id", tc.name, payload["ItemId"])
+			}
+			if payload["MediaSourceId"] != "e01M90G3PD42JHJH4E0HKSX1DXR" {
+				t.Fatalf("%s MediaSourceId = %v, want UHD original media source id", tc.name, payload["MediaSourceId"])
+			}
+		}
+	})
+}

@@ -287,6 +287,10 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 	if !a.switchPlaybackSlot(w, r, mediaSource.ServerID, resolved.ServerID, virtualItemID, proxyDeviceID) {
 		return nil, "", false
 	}
+	// 同步更新虚拟条目的活跃流归属服务器，避免后续无 MediaSourceId 的会话上报回退到旧主服
+	if virtualItemID != "" {
+		a.IDStore.SetActiveStream(virtualItemID, mediaSource.ServerID)
+	}
 	// Prefer this server's own copy of the item when it has one.
 	for _, other := range resolved.OtherInstances {
 		if other.ServerID == mediaSource.ServerID {

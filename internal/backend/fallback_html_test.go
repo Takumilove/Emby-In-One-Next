@@ -81,3 +81,36 @@ func TestFallbackDoesNotBlockSVGOrXMLResponses(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackPreserves4xxStatusForHTMLErrorPage(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/danmu/item-a":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><body>404 Not Found</body></html>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	config := parityConfigWithUpstreams(fmt.Sprintf("  - name: \"A\"\n    url: %q\n    username: \"u1\"\n    password: \"p1\"\n", upstream.URL))
+
+	withTempAppPrepared(t, config, nil, func(app *App, handler http.Handler, dir string) {
+		token := loginToken(t, handler, "secret")
+		virtualID := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
+		rr := doJSONRequest(t, handler, http.MethodGet, "/api/danmu/"+virtualID, nil, token)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("fallback 404 html status = %d, want 404 body=%s", rr.Code, rr.Body.String())
+		}
+		if got := rr.Header().Get("Content-Type"); !strings.Contains(got, "application/json") {
+			t.Fatalf("content-type = %q, want application/json", got)
+		}
+		if strings.Contains(strings.ToLower(rr.Body.String()), "<html") {
+			t.Fatalf("expected html error body sanitized, got %q", rr.Body.String())
+		}
+	})
+}

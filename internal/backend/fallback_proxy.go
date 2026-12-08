@@ -94,7 +94,12 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if looksLikeHTMLDocument(bodyBytes, contentType) {
 			w.Header().Del("Content-Length")
-			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream returned HTML error page"})
+			// 清洗 HTML 错误页为 JSON，但保留上游 4xx（如 404）原状态码，仅 5xx 映射为 502
+			statusCode := http.StatusBadGateway
+			if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
+				statusCode = resp.StatusCode
+			}
+			writeJSON(w, statusCode, map[string]any{"message": "Upstream returned HTML error page"})
 			return
 		}
 	}
