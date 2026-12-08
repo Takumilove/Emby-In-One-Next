@@ -117,7 +117,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ env.GOCACHE }}
-          key: release-test-go-build-${{ hashFiles('go.mod', 'third_party/**') }}
+          key: release-test-go-build-${{ hashFiles('go.mod', 'third_party/**', 'internal/sqlite/**') }}
           restore-keys: |
             release-test-go-build-
 
@@ -207,7 +207,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/go-build-cache-${{ matrix.goarch }}
-          key: release-go-build-${{ matrix.goarch }}-${{ hashFiles('go.mod', 'third_party/**') }}
+          key: release-go-build-${{ matrix.goarch }}-${{ hashFiles('go.mod', 'third_party/**', 'internal/sqlite/**') }}
           restore-keys: |
             release-go-build-${{ matrix.goarch }}-
 

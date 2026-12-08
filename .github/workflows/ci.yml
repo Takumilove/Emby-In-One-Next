@@ -25,7 +25,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ env.GOCACHE }}
-          key: ci-go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'third_party/**') }}
+          key: ci-go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'third_party/**', 'internal/sqlite/**') }}
           restore-keys: |
             ci-go-build-${{ runner.os }}-
       # The SQLite driver is cgo over a vendored amalgamation, so the package only builds

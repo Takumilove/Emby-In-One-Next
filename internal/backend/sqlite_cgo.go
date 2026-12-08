@@ -1,210 +1,95 @@
 package backend
 
-/*
-#cgo CFLAGS: -I${SRCDIR}/../../third_party/sqlite -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION
-#cgo linux CFLAGS: -D_GNU_SOURCE
-#include <stdlib.h>
-#include "../../third_party/sqlite/sqlite3.c"
-static int bind_text_transient(sqlite3_stmt* stmt, int idx, const char* value) {
-    return sqlite3_bind_text(stmt, idx, value, -1, SQLITE_TRANSIENT);
-}
-*/
-import "C"
-
 import (
 	"errors"
-	"fmt"
-	"sync"
-	"unsafe"
+
+	"emby-in-one-next/internal/sqlite"
 )
 
-const (
-	sqliteRow  = 100
-	sqliteDone = 101
-)
-
+// sqliteDB / sqliteStmt 作为包内薄代理转发给独立的 internal/sqlite CGO 包，
+// 保持 backend 包为纯 Go，改动业务逻辑时不再触发 sqlite3.c 重编。
 type sqliteDB struct {
-	ptr *C.sqlite3
-
-	// writeMu serializes every write statement and transaction issued on this handle.
-	// All stores share one SQLite connection, and a transaction is connection-scoped:
-	// without this lock an autocommit write issued by another store while a transaction
-	// is open lands inside that transaction and is silently rolled back (or committed
-	// early) with it.
-	writeMu sync.Mutex
+	raw *sqlite.DB
 }
 
 type sqliteStmt struct {
-	ptr *C.sqlite3_stmt
+	raw *sqlite.Stmt
 }
 
 func openSQLite(path string) (*sqliteDB, error) {
-	cPath := C.CString(path)
-	defer C.free(unsafe.Pointer(cPath))
-	var db *C.sqlite3
-	if rc := C.sqlite3_open(cPath, &db); rc != 0 {
-		errMsg := C.GoString(C.sqlite3_errmsg(db))
-		if db != nil {
-			_ = closeSQLite(&sqliteDB{ptr: db})
-		}
-		return nil, fmt.Errorf("sqlite open: %s", errMsg)
+	raw, err := sqlite.Open(path)
+	if err != nil {
+		return nil, err
 	}
-	handle := &sqliteDB{ptr: db}
-	// Defense in depth: the write lock above already serializes writers, but a busy
-	// timeout keeps a second connection (or a future one) from failing instantly.
-	if err := handle.exec(`PRAGMA busy_timeout = 5000`); err != nil {
-		_ = closeSQLite(handle)
-		return nil, fmt.Errorf("sqlite busy_timeout: %w", err)
-	}
-	return handle, nil
-}
-
-// withWriteLock runs fn while holding the connection's write lock. Use it for single
-// write statements so they cannot interleave with another store's open transaction.
-func (db *sqliteDB) withWriteLock(fn func() error) error {
-	if db == nil {
-		return errors.New("sqlite: nil database handle")
-	}
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-	return fn()
-}
-
-// withWriteTx runs fn inside BEGIN IMMEDIATE ... COMMIT under the connection's write
-// lock. Every multi-statement write must go through here so other stores cannot slip
-// autocommit statements into (or lose theirs to) our transaction.
-//
-// Lock order is store.mu -> db.writeMu. Nothing inside fn may call back into a store,
-// so writeMu is only ever held for one statement or one transaction.
-func (db *sqliteDB) withWriteTx(fn func() error) error {
-	return db.withWriteLock(func() error {
-		if err := db.exec(`BEGIN IMMEDIATE`); err != nil {
-			return err
-		}
-		if err := fn(); err != nil {
-			_ = db.exec(`ROLLBACK`)
-			return err
-		}
-		if err := db.exec(`COMMIT`); err != nil {
-			_ = db.exec(`ROLLBACK`)
-			return err
-		}
-		return nil
-	})
-}
-
-// writeParams runs a parameterized write statement under the connection write lock.
-func (db *sqliteDB) writeParams(query string, args ...any) error {
-	return db.withWriteLock(func() error { return db.execParams(query, args...) })
+	return &sqliteDB{raw: raw}, nil
 }
 
 func closeSQLite(db *sqliteDB) error {
-	if db == nil || db.ptr == nil {
+	if db == nil || db.raw == nil {
 		return nil
 	}
-	if rc := C.sqlite3_close(db.ptr); rc != 0 {
-		return errors.New(C.GoString(C.sqlite3_errmsg(db.ptr)))
+	return db.raw.Close()
+}
+
+func (db *sqliteDB) withWriteLock(fn func() error) error {
+	if db == nil || db.raw == nil {
+		return errors.New("sqlite: nil database handle")
 	}
-	db.ptr = nil
-	return nil
+	return db.raw.WithWriteLock(fn)
+}
+
+func (db *sqliteDB) withWriteTx(fn func() error) error {
+	if db == nil || db.raw == nil {
+		return errors.New("sqlite: nil database handle")
+	}
+	return db.raw.WithWriteTx(fn)
+}
+
+func (db *sqliteDB) writeParams(query string, args ...any) error {
+	if db == nil || db.raw == nil {
+		return errors.New("sqlite: nil database handle")
+	}
+	return db.raw.WriteParams(query, args...)
 }
 
 func (db *sqliteDB) exec(query string) error {
-	cQuery := C.CString(query)
-	defer C.free(unsafe.Pointer(cQuery))
-	var errMsg *C.char
-	if rc := C.sqlite3_exec(db.ptr, cQuery, nil, nil, &errMsg); rc != 0 {
-		if errMsg != nil {
-			defer C.sqlite3_free(unsafe.Pointer(errMsg))
-			return errors.New(C.GoString(errMsg))
-		}
-		return errors.New(C.GoString(C.sqlite3_errmsg(db.ptr)))
-	}
-	return nil
+	return db.raw.Exec(query)
 }
 
-// execParams runs a write query with parameterized arguments to prevent SQL injection.
 func (db *sqliteDB) execParams(query string, args ...any) error {
-	stmt, err := db.prepare(query)
-	if err != nil {
-		return err
-	}
-	defer stmt.finalize()
-	if err := stmt.bindAll(args...); err != nil {
-		return err
-	}
-	if _, err := stmt.step(); err != nil {
-		return err
-	}
-	return nil
+	return db.raw.ExecParams(query, args...)
 }
 
 func (db *sqliteDB) prepare(query string) (*sqliteStmt, error) {
-	cQuery := C.CString(query)
-	defer C.free(unsafe.Pointer(cQuery))
-	var stmt *C.sqlite3_stmt
-	if rc := C.sqlite3_prepare_v2(db.ptr, cQuery, -1, &stmt, nil); rc != 0 {
-		return nil, errors.New(C.GoString(C.sqlite3_errmsg(db.ptr)))
+	stmt, err := db.raw.Prepare(query)
+	if err != nil {
+		return nil, err
 	}
-	return &sqliteStmt{ptr: stmt}, nil
+	return &sqliteStmt{raw: stmt}, nil
 }
 
 func (stmt *sqliteStmt) finalize() {
-	if stmt != nil && stmt.ptr != nil {
-		C.sqlite3_finalize(stmt.ptr)
-		stmt.ptr = nil
+	if stmt != nil && stmt.raw != nil {
+		stmt.raw.Finalize()
 	}
 }
 
 func (stmt *sqliteStmt) bindAll(args ...any) error {
-	for i, arg := range args {
-		switch v := arg.(type) {
-		case string:
-			cValue := C.CString(v)
-			if rc := C.bind_text_transient(stmt.ptr, C.int(i+1), cValue); rc != 0 {
-				C.free(unsafe.Pointer(cValue))
-				return fmt.Errorf("sqlite bind text: %d", int(rc))
-			}
-			C.free(unsafe.Pointer(cValue))
-		case int:
-			if rc := C.sqlite3_bind_int(stmt.ptr, C.int(i+1), C.int(v)); rc != 0 {
-				return fmt.Errorf("sqlite bind int: %d", int(rc))
-			}
-		case int64:
-			if rc := C.sqlite3_bind_int64(stmt.ptr, C.int(i+1), C.sqlite3_int64(v)); rc != 0 {
-				return fmt.Errorf("sqlite bind int64: %d", int(rc))
-			}
-		default:
-			return fmt.Errorf("unsupported sqlite bind type %T", arg)
-		}
-	}
-	return nil
+	return stmt.raw.BindAll(args...)
 }
 
 func (stmt *sqliteStmt) step() (bool, error) {
-	rc := C.sqlite3_step(stmt.ptr)
-	switch rc {
-	case sqliteRow:
-		return true, nil
-	case sqliteDone:
-		return false, nil
-	default:
-		return false, fmt.Errorf("sqlite step: %d", int(rc))
-	}
+	return stmt.raw.Step()
 }
 
 func (stmt *sqliteStmt) columnText(index int) string {
-	text := C.sqlite3_column_text(stmt.ptr, C.int(index))
-	if text == nil {
-		return ""
-	}
-	return C.GoString((*C.char)(unsafe.Pointer(text)))
+	return stmt.raw.ColumnText(index)
 }
 
 func (stmt *sqliteStmt) columnInt(index int) int {
-	return int(C.sqlite3_column_int(stmt.ptr, C.int(index)))
+	return stmt.raw.ColumnInt(index)
 }
 
 func (stmt *sqliteStmt) columnInt64(index int) int64 {
-	return int64(C.sqlite3_column_int64(stmt.ptr, C.int(index)))
+	return stmt.raw.ColumnInt64(index)
 }
