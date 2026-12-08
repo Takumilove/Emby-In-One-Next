@@ -239,9 +239,9 @@
       <div class="card p-4 md:p-6">
         <div class="mb-4">
           <h3 class="font-bold text-lg">最近采集（最多 10 条）</h3>
-          <p class="text-xs text-slate-500">管理员使用真实 Emby 客户端登录本网关时自动采集并按完整设备指纹去重。</p>
+          <p class="text-xs text-slate-500">任意账号使用真实 Emby 客户端登录本网关时自动采集并按完整设备指纹去重。</p>
         </div>
-        <div v-if="uaRecent.length === 0" class="py-8 text-center text-sm text-slate-400 italic">暂无采集记录，请用客户端以管理员身份登录一次本代理</div>
+        <div v-if="uaRecent.length === 0" class="py-8 text-center text-sm text-slate-400 italic">暂无采集记录，请用真实 Emby 客户端登录一次本代理</div>
         <div v-else class="overflow-x-auto">
           <table class="w-full min-w-[700px] text-left border-collapse">
             <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase">

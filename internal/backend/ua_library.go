@@ -139,7 +139,7 @@ func defaultResidentName(f UAIdentityFields) string {
 	return "默认常驻身份"
 }
 
-// RecordCapture 记录管理员真实客户端的完整身份；按 7 字段指纹去重最多保留 10 条，首次采集时自动种子化一条常驻身份。
+// RecordCapture 记录已认证账号使用真实客户端登录时的完整身份；按 7 字段指纹去重最多保留 10 条，首次采集时自动种子化一条常驻身份。
 func (s *UALibraryService) RecordCapture(headers http.Header) {
 	if s == nil {
 		return

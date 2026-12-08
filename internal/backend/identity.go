@@ -455,7 +455,7 @@ func hasPassthroughIdentity(headers http.Header) bool {
 		return true
 	}
 	ua := strings.ToLower(strings.TrimSpace(headers.Get("User-Agent")))
-	return strings.Contains(ua, "emby") || strings.Contains(ua, "infuse") || strings.Contains(ua, "jellyfin") || strings.Contains(ua, "swiftfin")
+	return strings.Contains(ua, "emby") || strings.Contains(ua, "infuse") || strings.Contains(ua, "jellyfin") || strings.Contains(ua, "swiftfin") || strings.Contains(ua, "hills")
 }
 
 func cloneHeader(header http.Header) http.Header {

@@ -121,12 +121,7 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		a.loginLimiter.recordSuccess(ip)
 		if token, _ := result["AccessToken"].(string); token != "" {
-			if hasPassthroughIdentity(r.Header) {
-				a.Identity.SetCaptured(token, r.Header)
-				if a.UALibrary != nil {
-					a.UALibrary.RecordCapture(r.Header)
-				}
-			}
+			a.captureAuthenticatedClientIdentity(token, r.Header)
 		}
 		if a.Logger != nil {
 			a.Logger.Infof("Login success: user=%q role=admin ip=%s", username, r.RemoteAddr)
@@ -139,12 +134,13 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	if a.UserStore != nil {
 		user := a.UserStore.Authenticate(username, password)
 		if user != nil {
-			response, _, authErr := a.Auth.AuthenticateUser(user)
+			response, token, authErr := a.Auth.AuthenticateUser(user)
 			if authErr != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": authErr.Error()})
 				return
 			}
 			a.loginLimiter.recordSuccess(ip)
+			a.captureAuthenticatedClientIdentity(token, r.Header)
 			if a.Logger != nil {
 				a.Logger.Infof("Login success: user=%q role=user ip=%s", user.Username, r.RemoteAddr)
 			}
@@ -159,6 +155,20 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		a.Logger.Warnf("Login failed: user=%q ip=%s client=%q", username, ip, r.Header.Get("X-Emby-Client"))
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid username or password"})
+}
+
+// captureAuthenticatedClientIdentity 在任意已认证账号通过真实 Emby 客户端登录成功后，
+// 捕获其请求头用于透传身份与 UA 管理的「最近采集」历史。
+func (a *App) captureAuthenticatedClientIdentity(token string, headers http.Header) {
+	if token == "" || !hasPassthroughIdentity(headers) {
+		return
+	}
+	if a.Identity != nil {
+		a.Identity.SetCaptured(token, headers)
+	}
+	if a.UALibrary != nil {
+		a.UALibrary.RecordCapture(headers)
+	}
 }
 
 func (a *App) handleUsersPublic(w http.ResponseWriter, r *http.Request) {

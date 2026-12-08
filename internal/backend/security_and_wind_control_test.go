@@ -251,6 +251,85 @@ func TestUALibraryResidentLifecycleAndFixedOutboundHeaders(t *testing.T) {
 	})
 }
 
+func TestRegularUserClientLoginCapturesUAAndIdentity(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-ua", "User": map[string]any{"Id": "u-ua"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		// 管理员仅以浏览器身份登录后台创建普通用户，不触发 Emby 客户端 UA 采集
+		adminLoginReq := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName",
+			strings.NewReader(`{"Username":"admin","Pw":"secret"}`))
+		adminLoginReq.Header.Set("Content-Type", "application/json")
+		adminLoginReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/130.0")
+		adminLoginRR := httptest.NewRecorder()
+		handler.ServeHTTP(adminLoginRR, adminLoginReq)
+		if adminLoginRR.Code != http.StatusOK {
+			t.Fatalf("admin browser login failed: %d body=%s", adminLoginRR.Code, adminLoginRR.Body.String())
+		}
+		var adminLoginResp struct {
+			AccessToken string `json:"AccessToken"`
+		}
+		if err := json.Unmarshal(adminLoginRR.Body.Bytes(), &adminLoginResp); err != nil || adminLoginResp.AccessToken == "" {
+			t.Fatalf("missing admin token: %v", err)
+		}
+		adminToken := adminLoginResp.AccessToken
+
+		_ = createTestUser(t, handler, adminToken, "rao", "rao123456")
+
+		// 普通用户 rao 使用 Hills Windows 登录（即使不带 X-Emby-Device-Id / X-Emby-Client 头）
+		userLoginReq := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName",
+			strings.NewReader(`{"Username":"rao","Pw":"rao123456"}`))
+		userLoginReq.Header.Set("Content-Type", "application/json")
+		userLoginReq.Header.Set("User-Agent", "Hills Windows/1.7.2 (windows; 26100)")
+		userLoginRR := httptest.NewRecorder()
+		handler.ServeHTTP(userLoginRR, userLoginReq)
+		if userLoginRR.Code != http.StatusOK {
+			t.Fatalf("regular user Hills login failed: %d body=%s", userLoginRR.Code, userLoginRR.Body.String())
+		}
+		var userLoginResp struct {
+			AccessToken string `json:"AccessToken"`
+		}
+		if err := json.Unmarshal(userLoginRR.Body.Bytes(), &userLoginResp); err != nil || userLoginResp.AccessToken == "" {
+			t.Fatalf("missing user token: %v", err)
+		}
+
+		// 验证 Identity 已按普通用户 token 捕获请求头
+		captured := app.Identity.GetCaptured(userLoginResp.AccessToken)
+		if got := captured.Get("User-Agent"); got != "Hills Windows/1.7.2 (windows; 26100)" {
+			t.Fatalf("captured User-Agent = %q, want Hills Windows/1.7.2 (windows; 26100)", got)
+		}
+
+		// 验证管理后台 UA 管理能看到最近采集记录与自动种子化的常驻身份
+		rr := doJSONRequest(t, handler, http.MethodGet, "/admin/api/ua", nil, adminToken)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /admin/api/ua status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		var uaResp struct {
+			Recent   []RecentUACapture `json:"recent"`
+			Resident []struct {
+				ID        string `json:"id"`
+				UserAgent string `json:"userAgent"`
+			} `json:"resident"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &uaResp); err != nil {
+			t.Fatalf("unmarshal ua list: %v", err)
+		}
+		if len(uaResp.Recent) == 0 || uaResp.Recent[0].UserAgent != "Hills Windows/1.7.2 (windows; 26100)" {
+			t.Fatalf("expected Hills Windows in recent captures, got %+v", uaResp.Recent)
+		}
+		if len(uaResp.Resident) == 0 || uaResp.Resident[0].UserAgent != "Hills Windows/1.7.2 (windows; 26100)" {
+			t.Fatalf("expected seeded resident UA from regular user login, got %+v", uaResp.Resident)
+		}
+	})
+}
+
 func TestLiveGrantsPasswordRevocationAndDiagnosticFields(t *testing.T) {
 	upA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
